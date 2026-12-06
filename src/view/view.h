@@ -261,9 +261,12 @@ namespace umbriel {
     // Called when the decoration object is created or destroyed (null) and for each mode request.
     void setXdgDecoration(wlr_xdg_toplevel_decoration_v1* decoration);
     void setLegacyDecorationPreference(std::optional<bool> serverSide);
+    // External space reserved above client content. Overlay bars reserve none.
     int titleBarHeight() const;
     // The title bar, or the attached chrome, that shares this window's frame.
     ChromeFrame chromeFrame() const;
+    int titleBarVisualHeight() const;
+    bool titleBarIsOverlay() const { return m_titleBarIsOverlay; }
     void syncSsdFrame();
     SsdFramePoint ssdFramePointAt(double lx, double ly) const;
     SsdFrame* ssdFrame() const { return m_ssdFrame.get(); }
@@ -1260,6 +1263,7 @@ namespace umbriel {
     std::optional<bool> m_xdgDecorationPreference;
     std::optional<bool> m_legacyDecorationPreference;
     std::optional<TitleBarMode> m_titleBarMode;
+    bool m_titleBarIsOverlay = false;
     bool wantsTitleBar(TitleBarMode mode) const;
     // Sends the decoration mode when it differs from the last one sent.
     void syncXdgDecorationMode(TitleBarMode mode);
