@@ -1,4 +1,4 @@
-#include "render/egl.h"
+#include "render/fx_renderer/effect.h"
 #include "render_fixture.h"
 
 #include <linux/dma-buf.h>
@@ -18,11 +18,22 @@ static bool dmabuf_sync(int fd, uint64_t flags) {
   return ioctl(fd, DMA_BUF_IOCTL_SYNC, &sync) == 0;
 }
 
-// Reads one ARGB8888 pixel straight from the DMA-BUF memory, bypassing EGL.
+// Reads one 32-bit pixel from the actual buffer, bypassing Vulkan.
 static bool read_mapped_pixel(struct wlr_buffer* buffer, int x, int y, uint32_t* out) {
   struct wlr_dmabuf_attributes dmabuf = {0};
-  if (!check(wlr_buffer_get_dmabuf(buffer, &dmabuf), "target exports a DMA-BUF")) {
-    return false;
+  if (!wlr_buffer_get_dmabuf(buffer, &dmabuf)) {
+    void* data;
+    uint32_t format;
+    size_t stride;
+    if (!check(
+            wlr_buffer_begin_data_ptr_access(buffer, WLR_BUFFER_DATA_PTR_ACCESS_READ, &data, &format, &stride),
+            "target exposes CPU pixels"
+        )) {
+      return false;
+    }
+    memcpy(out, (const uint8_t*)data + (size_t)y * stride + (size_t)x * 4, sizeof(*out));
+    wlr_buffer_end_data_ptr_access(buffer);
+    return true;
   }
   const size_t size = dmabuf.offset[0] + (size_t)dmabuf.stride[0] * buffer->height;
   uint8_t* map = mmap(NULL, size, PROT_READ, MAP_SHARED, dmabuf.fd[0], 0);
@@ -108,6 +119,63 @@ static bool linear_is_render_format(struct fixture* fixture) {
   );
 }
 
+static bool buffer_needs_readback(struct fixture* fixture, struct wlr_buffer* buffer) {
+  struct wlr_dmabuf_attributes dmabuf;
+  return !wlr_buffer_get_dmabuf(buffer, &dmabuf)
+      || fx_renderer_layout_needs_readback(fixture->renderer, dmabuf.format, dmabuf.modifier);
+}
+
+static bool test_staged_effect_capture(struct fixture* fixture) {
+  struct fx_renderer* renderer = fx_get_renderer(fixture->renderer);
+  if (!wlr_drm_format_set_add(&renderer->vk->readback_formats, DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_LINEAR)) {
+    return false;
+  }
+  struct wlr_buffer* buffer = create_linear_buffer(fixture);
+  if (!check(buffer != NULL, "allocate a staged LINEAR buffer")) {
+    return false;
+  }
+
+  struct wlr_dmabuf_attributes dmabuf;
+  if (!wlr_buffer_get_dmabuf(buffer, &dmabuf)) {
+    wlr_buffer_drop(buffer);
+    return true;
+  }
+
+  bool ok = render_pattern(fixture, buffer);
+  struct fx_framebuffer* framebuffer = fx_framebuffer_lookup(renderer, buffer);
+  ok = ok && check(
+      framebuffer != NULL && framebuffer->readback && framebuffer->readback_sample.is_external,
+      "force separate staging and external images"
+  );
+  struct wlr_render_pass* pass = ok ? wlr_renderer_begin_buffer_pass(fixture->renderer, buffer, NULL) : NULL;
+  if (check(pass != NULL, "begin a new staged frame")) {
+    wlr_render_pass_add_rect(
+        pass,
+        &(struct wlr_render_rect_options){
+            .box = {.width = TARGET_WIDTH, .height = TARGET_HEIGHT},
+            .color = {.g = 1.0F, .a = 1.0F},
+            .blend_mode = WLR_RENDER_BLEND_MODE_NONE,
+        }
+    );
+    ok = check(
+        fx_render_pass_save_effect_capture(fx_get_render_pass(pass)),
+        "capture the new frame before LINEAR writeback"
+    );
+    ok = check(wlr_render_pass_submit(pass), "submit the staged frame") && ok;
+  } else {
+    ok = false;
+  }
+
+  uint32_t pixels[TARGET_WIDTH * TARGET_HEIGHT] = {0};
+  ok = ok
+      && check(framebuffer->effect_capture_valid, "publish the saved effect capture")
+      && check(read_buffer(fixture, buffer, DRM_FORMAT_ARGB8888, TARGET_WIDTH * sizeof(pixels[0]), pixels),
+               "read the saved staged frame")
+      && check(pixels[0] == 0xFF00FF00, "capture uses the new staged frame instead of stale DMA-BUF pixels");
+  wlr_buffer_drop(buffer);
+  return ok;
+}
+
 // The cursor plane path: wlroots intersects the plane's LINEAR-only ARGB8888
 // with the render formats and renders the cursor into that buffer.
 static bool test_linear_target(struct fixture* fixture) {
@@ -124,11 +192,11 @@ static bool test_linear_target(struct fixture* fixture) {
   bool ok = render_pattern(fixture, buffer);
 
   struct fx_framebuffer* framebuffer = fx_framebuffer_get_or_create(renderer, buffer);
-  const bool expect_readback = renderer->readback_formats.len > 0;
-  ok = ok
-      && check(
-           framebuffer != NULL && framebuffer->readback == expect_readback, "readback only where EGL cannot render"
-      );
+  const bool expect_readback = buffer_needs_readback(fixture, buffer);
+  ok = ok && check(
+      framebuffer != NULL && framebuffer->readback == expect_readback,
+      "ARGB8888 readback matches the allocated buffer"
+  );
   // Rows in memory run top to bottom, as the cursor plane scans them out.
   ok = ok && expect_pixel(buffer, 0, 0, 0xFF0000FF);
   ok = ok && expect_pixel(buffer, TARGET_WIDTH / 2 - 1, TARGET_HEIGHT / 4 - 1, 0xFF0000FF);
@@ -136,7 +204,7 @@ static bool test_linear_target(struct fixture* fixture) {
   ok = ok && expect_pixel(buffer, TARGET_WIDTH - 1, TARGET_HEIGHT - 1, 0xFFFF0000);
 
   wlr_buffer_drop(buffer);
-  return ok;
+  return ok && test_staged_effect_capture(fixture);
 }
 
 static bool test_linear_xrgb_target(struct fixture* fixture) {
@@ -155,16 +223,50 @@ static bool test_linear_xrgb_target(struct fixture* fixture) {
   bool ok = render_pattern(fixture, buffer);
 
   struct fx_framebuffer* framebuffer = fx_framebuffer_get_or_create(renderer, buffer);
-  const bool expect_readback =
-      wlr_drm_format_set_has(&renderer->readback_formats, DRM_FORMAT_XRGB8888, DRM_FORMAT_MOD_LINEAR);
+  const bool expect_readback = buffer_needs_readback(fixture, buffer);
   ok = ok
       && check(
            framebuffer != NULL && framebuffer->readback == expect_readback,
-           "XRGB8888 LINEAR readback only where EGL cannot render"
+           "XRGB8888 readback matches the allocated buffer"
       );
   // Alpha is not part of XRGB8888; compare RGB bytes only.
   ok = ok && expect_pixel_rgb(buffer, 0, 0, 0x0000FF);
   ok = ok && expect_pixel_rgb(buffer, TARGET_WIDTH / 2, 0, 0xFF0000);
+  if (ok) {
+    struct fx_vk_image* image = fx_framebuffer_sampling_image(framebuffer);
+    const VkFormatFeatureFlags saved_features = image->external_format_features;
+    image->external_format_features &= ~VK_FORMAT_FEATURE_BLIT_SRC_BIT;
+    struct wlr_texture* texture = wlr_texture_from_buffer(fixture->renderer, buffer);
+    uint32_t pixels[8] = {0};
+    ok = check(texture != NULL, "create the readback source texture")
+        && check(
+             wlr_texture_read_pixels(
+                 texture,
+                 &(struct wlr_texture_read_pixels_options){
+                     .data = pixels,
+                     .format = DRM_FORMAT_ABGR8888,
+                     .stride = 4 * sizeof(pixels[0]),
+                     .dst_x = 1,
+                     .src_box = {.x = TARGET_WIDTH / 2 - 1, .width = 2, .height = 2},
+                 }
+             ),
+             "convert an XRGB crop to ABGR"
+        );
+    ok = ok
+        && check(
+             pixels[0] == 0
+                 && pixels[1] == 0xFFFF0000
+                 && pixels[2] == 0xFF0000FF
+                 && pixels[3] == 0
+                 && pixels[4] == 0
+                 && pixels[5] == 0xFFFF0000
+                 && pixels[6] == 0xFF0000FF
+                 && pixels[7] == 0,
+             "conversion preserves channels, opacity, crop and destination padding"
+        );
+    wlr_texture_destroy(texture);
+    image->external_format_features = saved_features;
+  }
   wlr_buffer_drop(buffer);
   return ok;
 }
@@ -249,22 +351,156 @@ static bool test_linear_shm_capture(struct fixture* fixture) {
   return ok;
 }
 
-// Swapchains and capture buffers allocate from the whole modifier list. They
-// must keep a natively renderable layout and never fall onto the copy path.
+// A full-format DMA-BUF uses a native render modifier. A CPU buffer
+// receives the same frame through writeback.
 static bool test_full_format_avoids_readback(struct fixture* fixture) {
   struct fx_renderer* renderer = fx_get_renderer(fixture->renderer);
-  if (renderer->readback_formats.len == 0) {
-    fprintf(stderr, "SKIP: EGL renders every ARGB8888 layout on this device\n");
-    return true;
-  }
-
   struct wlr_buffer* buffer = create_output_buffer(fixture, DRM_FORMAT_ARGB8888, TARGET_WIDTH, TARGET_HEIGHT);
   if (!check(buffer != NULL, "allocate from the full ARGB8888 render format")) {
     return false;
   }
   struct fx_framebuffer* framebuffer = fx_framebuffer_get_or_create(renderer, buffer);
-  bool ok = check(framebuffer != NULL && !framebuffer->readback, "full-format buffer renders natively");
+  struct wlr_dmabuf_attributes dmabuf;
+  const bool dmabuf_target = wlr_buffer_get_dmabuf(buffer, &dmabuf);
+  bool ok = check(
+      framebuffer != NULL && framebuffer->readback == !dmabuf_target,
+      "full-format DMA-BUF renders natively and CPU buffer receives writeback"
+  );
+  uint32_t pixels[TARGET_WIDTH * TARGET_HEIGHT] = {0};
+  ok = ok && render_pattern(fixture, buffer)
+      && check(read_buffer(fixture, buffer, DRM_FORMAT_ARGB8888, TARGET_WIDTH * sizeof(pixels[0]), pixels),
+               "read the full-format frame")
+      && check(pixels[0] == 0xFF0000FF && pixels[TARGET_WIDTH - 1] == 0xFFFF0000,
+               "full-format rendering preserves the pattern");
   wlr_buffer_drop(buffer);
+  return ok;
+}
+
+static bool test_modifier_foreign_release(struct fixture* fixture) {
+  struct fx_renderer* renderer = fx_get_renderer(fixture->renderer);
+  if (renderer->vk->is_software) {
+    // Software Vulkan (lavapipe) has no hardware modifiers or DCC.
+    return true;
+  }
+
+  struct fx_vk_device* reader_vk = fx_vk_device_create(renderer->vk->drm_fd, false);
+  if (!check(reader_vk != NULL, "create independent Vulkan device for readback")) {
+    return false;
+  }
+
+  const uint32_t formats[] = {DRM_FORMAT_XRGB2101010, DRM_FORMAT_ARGB8888};
+  size_t tested = 0;
+  bool ok = true;
+
+  for (size_t fi = 0; fi < sizeof(formats) / sizeof(formats[0]) && ok; fi++) {
+    const uint32_t drm_fmt = formats[fi];
+    const struct wlr_drm_format* fmt =
+        wlr_drm_format_set_get(&renderer->vk->dmabuf_render_formats, drm_fmt);
+    if (fmt == NULL) {
+      continue;
+    }
+
+    for (size_t mi = 0; mi < fmt->len && ok; mi++) {
+      const uint64_t mod = fmt->modifiers[mi];
+      if (mod == DRM_FORMAT_MOD_INVALID) {
+        continue;
+      }
+
+      struct wlr_drm_format_set single = {0};
+      wlr_drm_format_set_add(&single, drm_fmt, mod);
+      struct wlr_buffer* buffer = wlr_allocator_create_buffer(
+          fixture->allocator, TARGET_WIDTH, TARGET_HEIGHT,
+          wlr_drm_format_set_get(&single, drm_fmt)
+      );
+      wlr_drm_format_set_finish(&single);
+      if (buffer == NULL) {
+        continue;
+      }
+
+      struct wlr_render_pass* pass = wlr_renderer_begin_buffer_pass(fixture->renderer, buffer, NULL);
+      if (!check(pass != NULL, "begin pass on modifier buffer")) {
+        wlr_buffer_drop(buffer);
+        ok = false;
+        break;
+      }
+      wlr_render_pass_add_rect(
+          pass,
+          &(struct wlr_render_rect_options){
+              .box = {.width = TARGET_WIDTH, .height = TARGET_HEIGHT},
+              .color = {.r = 0.2F, .g = 0.6F, .b = 0.8F, .a = 1.0F},
+              .blend_mode = WLR_RENDER_BLEND_MODE_NONE,
+          }
+      );
+      if (!check(wlr_render_pass_submit(pass), "submit pass on modifier buffer")) {
+        wlr_buffer_drop(buffer);
+        ok = false;
+        break;
+      }
+
+      struct fx_framebuffer* fb = fx_framebuffer_get_or_create(renderer, buffer);
+      if (!check(fb != NULL && fb->image.foreign_owned,
+                 "output buffer released to FOREIGN_EXT after submit")) {
+        wlr_buffer_drop(buffer);
+        ok = false;
+        break;
+      }
+
+      struct wlr_dmabuf_attributes dmabuf = {0};
+      if (!check(wlr_buffer_get_dmabuf(buffer, &dmabuf), "export modifier DMA-BUF")) {
+        wlr_buffer_drop(buffer);
+        ok = false;
+        break;
+      }
+
+      struct fx_vk_image reader_img = {0};
+      if (!check(fx_vk_image_import_dmabuf(
+                     reader_vk, &dmabuf,
+                     VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, &reader_img),
+                 "independent Vulkan device imports modifier DMA-BUF")) {
+        wlr_buffer_drop(buffer);
+        ok = false;
+        break;
+      }
+
+      uint32_t pixel = 0;
+      bool rb_ok = check(
+          fx_vk_image_readback(&reader_img, &pixel, sizeof(pixel), TARGET_WIDTH / 2, TARGET_HEIGHT / 2, 1, 1),
+          "independent Vulkan device reads back modifier DMA-BUF"
+      );
+      fx_vk_image_destroy(&reader_img);
+      wlr_buffer_drop(buffer);
+      if (!rb_ok) {
+        ok = false;
+        break;
+      }
+
+      uint8_t r = 0, g = 0, b = 0;
+      if (drm_fmt == DRM_FORMAT_XRGB2101010) {
+        r = (uint8_t)(((pixel >> 20) & 0x3FFu) >> 2);
+        g = (uint8_t)(((pixel >> 10) & 0x3FFu) >> 2);
+        b = (uint8_t)((pixel & 0x3FFu) >> 2);
+      } else {
+        r = (uint8_t)((pixel >> 16) & 0xFFu);
+        g = (uint8_t)((pixel >> 8) & 0xFFu);
+        b = (uint8_t)(pixel & 0xFFu);
+      }
+      // Expected ~(51, 153, 204) for (0.2, 0.6, 0.8)
+      if (abs((int)r - 51) > 4 || abs((int)g - 153) > 4 || abs((int)b - 204) > 4) {
+        fprintf(stderr,
+                "FAIL: fmt=0x%08x mod=0x%016llx pixel=(%u,%u,%u) expected~(51,153,204)\n",
+                drm_fmt, (unsigned long long)mod, r, g, b);
+        ok = false;
+        break;
+      }
+      tested++;
+    }
+  }
+
+  fx_vk_device_destroy(reader_vk);
+  if (ok && tested == 0) {
+    fprintf(stderr, "FAIL: no GBM modifiers were tested on hardware Vulkan\n");
+    ok = false;
+  }
   return ok;
 }
 
@@ -290,6 +526,8 @@ int main(int argc, char* argv[]) {
     ok = test_linear_shm_capture(&fixture);
   } else if (strcmp(argv[1], "full-format-avoids-readback") == 0) {
     ok = test_full_format_avoids_readback(&fixture);
+  } else if (strcmp(argv[1], "modifier-foreign-release") == 0) {
+    ok = test_modifier_foreign_release(&fixture);
   } else {
     fprintf(stderr, "unknown case: %s\n", argv[1]);
     ok = false;

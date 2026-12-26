@@ -20,6 +20,11 @@ bool env_parse_bool(const char* option) {
   return false;
 }
 
+bool env_is_enabled(const char* option) {
+  const char* env = getenv(option);
+  return env != NULL && env[0] != '\0' && strcmp(env, "0") != 0;
+}
+
 size_t env_parse_switch(const char* option, const char** switches) {
   const char* env = getenv(option);
   if (env) {

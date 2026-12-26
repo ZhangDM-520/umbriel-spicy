@@ -3,6 +3,7 @@
 
 #include "render/fx_renderer/animation_history.h"
 #include "umbrielfx/render/effect.h"
+#include "umbrielfx/render/pass.h"
 #include "umbrielfx/types/wlr_scene.h"
 
 struct scene_animation;

@@ -1,38 +1,42 @@
-#define EFFECTS % d
+#version 450
+#extension GL_GOOGLE_include_directive : require
 
-#if !defined(EFFECTS)
-#error "Missing shader preamble"
+#ifndef EFFECTS
+#define EFFECTS 0
 #endif
 
-precision highp float;
+layout(location = 0) in vec2 v_texcoord;
+layout(location = 0) out vec4 out_color;
 
-varying vec4 v_color;
-varying vec2 v_texcoord;
+layout(set = 0, binding = 1, std140) uniform FragUBO {
+  vec4 color;
+  vec2 clip_size;
+  vec2 clip_position;
+  float clip_radius_top_left;
+  float clip_radius_top_right;
+  float clip_radius_bottom_left;
+  float clip_radius_bottom_right;
+  int clip_inside;
+  int umbriel_corner_shape;
+  int _pad0;
+  int _pad1;
+};
 
 #if EFFECTS
-uniform vec2 clip_size;
-uniform vec2 clip_position;
-uniform bool clip_inside;
-uniform float clip_radius_top_left;
-uniform float clip_radius_top_right;
-uniform float clip_radius_bottom_left;
-uniform float clip_radius_bottom_right;
+#include "corner_shape.glsl"
+#include "corner_alpha.frag"
 #endif
-
-float corner_alpha(
-    vec2 size, vec2 position, bool is_cutout, float radius_tl, float radius_tr, float radius_bl, float radius_br
-);
 
 void main() {
 #if EFFECTS
   // Clipping
   float clip_corner_alpha = corner_alpha(
-      clip_size, clip_position, !clip_inside, clip_radius_top_left, clip_radius_top_right, clip_radius_bottom_left,
+      clip_size, clip_position, clip_inside == 0, clip_radius_top_left, clip_radius_top_right, clip_radius_bottom_left,
       clip_radius_bottom_right
   );
 
-  gl_FragColor = v_color * clip_corner_alpha;
+  out_color = color * clip_corner_alpha;
 #else
-  gl_FragColor = v_color;
+  out_color = color;
 #endif
 }

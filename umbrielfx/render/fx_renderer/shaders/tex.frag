@@ -1,44 +1,69 @@
-#define SOURCE % d
-#define EFFECTS % d
-#define SAMPLE_CLAMP % d
+#version 450
+#extension GL_GOOGLE_include_directive : require
 
 #define SOURCE_TEXTURE_RGBA 1
 #define SOURCE_TEXTURE_RGBX 2
 #define SOURCE_TEXTURE_EXTERNAL 3
 
-#if !defined(SOURCE) || !defined(EFFECTS) || !defined(SAMPLE_CLAMP)
-#error "Missing shader preamble"
+#ifndef SOURCE
+#define SOURCE SOURCE_TEXTURE_RGBA
+#endif
+#if !defined(EFFECTS) && defined(HAS_EFFECTS)
+#define EFFECTS HAS_EFFECTS
+#endif
+#ifndef EFFECTS
+#define EFFECTS 0
+#endif
+#ifndef SAMPLE_CLAMP
+#define SAMPLE_CLAMP 0
 #endif
 
-#if SOURCE == SOURCE_TEXTURE_EXTERNAL
-#extension GL_OES_EGL_image_external : require
+layout(location = 0) in vec2 v_texcoord;
+layout(location = 0) out vec4 out_color;
+
+layout(set = 0, binding = 1, std140) uniform FragUBO {
+  mat4 primaries_matrix;
+  vec4 sample_bounds;
+  vec2 source_luminances;
+  vec2 size;
+  vec2 position;
+  vec2 clip_size;
+  vec2 clip_position;
+  float alpha;
+  int source_tf;
+  float source_tf_power;
+  float lum_multiplier;
+  int target_tf;
+  int map_hdr_to_sdr;
+  float source_lut_dim;
+  float discard_transparent;
+  int clip_inside;
+  int umbriel_corner_shape;
+  float radius_top_left;
+  float radius_top_right;
+  float radius_bottom_left;
+  float radius_bottom_right;
+  float clip_radius_top_left;
+  float clip_radius_top_right;
+  float clip_radius_bottom_left;
+  float clip_radius_bottom_right;
+  mat4 region_mask_matrix;
+  int has_region_mask;
+  int _pad0;
+  int _pad1;
+  int _pad2;
+};
+
+layout(set = 0, binding = 2) uniform sampler2D tex;
+layout(set = 0, binding = 3) uniform sampler2D source_lut;
+layout(set = 0, binding = 4) uniform sampler2D region_mask;
+
+#include "icc_lut.frag"
+
+#if EFFECTS
+#include "corner_shape.glsl"
+#include "corner_alpha.frag"
 #endif
-
-// Unconditional highp: some drivers (NVIDIA) pick mediump through
-// GL_FRAGMENT_PRECISION_HIGH even when highp exists, which breaks PQ decoding.
-precision highp float;
-
-varying vec2 v_texcoord;
-
-#if SOURCE == SOURCE_TEXTURE_EXTERNAL
-uniform samplerExternalOES tex;
-#elif SOURCE == SOURCE_TEXTURE_RGBA || SOURCE == SOURCE_TEXTURE_RGBX
-uniform sampler2D tex;
-#endif
-
-uniform bool has_region_mask;
-uniform sampler2D region_mask;
-uniform mat3 region_mask_matrix;
-uniform float alpha;
-uniform int source_tf;
-uniform float source_tf_power;
-uniform mat3 primaries_matrix;
-uniform float lum_multiplier;
-uniform vec2 source_luminances;
-uniform int target_tf;
-uniform bool map_hdr_to_sdr;
-uniform sampler2D source_lut;
-uniform float source_lut_dim;
 
 #define TRANSFER_FUNCTION_PASSTHROUGH 0
 #define TRANSFER_FUNCTION_SRGB 1
@@ -50,43 +75,17 @@ uniform float source_lut_dim;
 #define TRANSFER_FUNCTION_LUT 64
 #define TRANSFER_FUNCTION_ICC_LUT 128
 
-vec3 sample_icc_lut(sampler2D table, float dim, vec3 rgb);
-
-#if EFFECTS
-uniform vec2 size;
-uniform vec2 position;
-uniform float radius_top_left;
-uniform float radius_top_right;
-uniform float radius_bottom_left;
-uniform float radius_bottom_right;
-
-uniform vec2 clip_size;
-uniform vec2 clip_position;
-uniform bool clip_inside;
-uniform float clip_radius_top_left;
-uniform float clip_radius_top_right;
-uniform float clip_radius_bottom_left;
-uniform float clip_radius_bottom_right;
-#endif
-
-uniform float discard_transparent;
-
 #if SAMPLE_CLAMP
-// Normalized texel range the fragment may sample: xy is the first sampled texel
-// center, zw the last. Source snapping and fractional filtering can reach past
-// an interior crop, including its integer edges. Clamp to the retained texel
-// centers so the client's transparent CSD margin cannot bleed into the content.
-uniform vec4 sample_bounds;
-#define SAMPLE_UV clamp(v_texcoord, sample_bounds.xy, sample_bounds.zw)
+#define SAMPLE_AT(uv) clamp((uv), sample_bounds.xy, sample_bounds.zw)
 #else
-#define SAMPLE_UV v_texcoord
+#define SAMPLE_AT(uv) (uv)
 #endif
 
-vec4 sample_texture() {
+vec4 sample_texel(vec2 uv) {
 #if SOURCE == SOURCE_TEXTURE_RGBA || SOURCE == SOURCE_TEXTURE_EXTERNAL
-  return texture2D(tex, SAMPLE_UV);
+  return texture(tex, SAMPLE_AT(uv));
 #elif SOURCE == SOURCE_TEXTURE_RGBX
-  return vec4(texture2D(tex, SAMPLE_UV).rgb, 1.0);
+  return vec4(texture(tex, SAMPLE_AT(uv)).rgb, 1.0);
 #endif
 }
 
@@ -137,8 +136,8 @@ float sample_source_lut(float value, float row) {
   float lower = floor(position);
   float upper = min(lower + 1.0, source_lut_dim - 1.0);
   float y = (row + 0.5) / 3.0;
-  float a = unpack_source_lut(texture2D(source_lut, vec2((lower + 0.5) / source_lut_dim, y)).ra);
-  float b = unpack_source_lut(texture2D(source_lut, vec2((upper + 0.5) / source_lut_dim, y)).ra);
+  float a = unpack_source_lut(texture(source_lut, vec2((lower + 0.5) / source_lut_dim, y)).ra);
+  float b = unpack_source_lut(texture(source_lut, vec2((upper + 0.5) / source_lut_dim, y)).ra);
   return mix(a, b, position - lower);
 }
 
@@ -189,8 +188,8 @@ vec4 convert_color(vec4 color) {
   }
 
   rgb *= lum_multiplier;
-  rgb = primaries_matrix * rgb;
-  if (map_hdr_to_sdr) {
+  rgb = mat3(primaries_matrix) * rgb;
+  if (map_hdr_to_sdr != 0) {
     rgb = hdr_to_sdr(rgb);
   }
   if (target_tf == TRANSFER_FUNCTION_SRGB) {
@@ -202,34 +201,28 @@ vec4 convert_color(vec4 color) {
   return vec4(rgb * color_alpha, color_alpha);
 }
 
-#if EFFECTS
-float corner_alpha(
-    vec2 size, vec2 position, bool is_cutout, float radius_tl, float radius_tr, float radius_bl, float radius_br
-);
-#endif
-
 void main() {
-  vec4 color = convert_color(sample_texture());
+  vec4 color = convert_color(sample_texel(v_texcoord));
 #if EFFECTS
   float quad_corner_alpha =
       corner_alpha(size, position, false, radius_top_left, radius_top_right, radius_bottom_left, radius_bottom_right);
 
   // Clipping
   float clip_corner_alpha = corner_alpha(
-      clip_size, clip_position, !clip_inside, clip_radius_top_left, clip_radius_top_right, clip_radius_bottom_left,
+      clip_size, clip_position, clip_inside == 0, clip_radius_top_left, clip_radius_top_right, clip_radius_bottom_left,
       clip_radius_bottom_right
   );
 
-  gl_FragColor = color * alpha * quad_corner_alpha * clip_corner_alpha;
+  out_color = color * alpha * quad_corner_alpha * clip_corner_alpha;
 #else
-  gl_FragColor = color * alpha;
+  out_color = color * alpha;
 #endif
 
-  if (has_region_mask) {
-    vec2 uv = (vec3(gl_FragCoord.xy, 1.0) * region_mask_matrix).xy;
-    gl_FragColor *= texture2D(region_mask, uv).a;
+  if (has_region_mask != 0) {
+    vec2 mask_uv = (vec3(gl_FragCoord.xy, 1.0) * mat3(region_mask_matrix)).xy;
+    out_color *= texture(region_mask, mask_uv).a;
   }
-  if (gl_FragColor.a < discard_transparent) {
+  if (out_color.a < discard_transparent) {
     discard;
   }
 }

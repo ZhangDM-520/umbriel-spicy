@@ -1,26 +1,31 @@
-precision highp float;
+#version 450
+#extension GL_GOOGLE_include_directive : require
 
-varying vec4 v_color;
-varying vec2 v_texcoord;
+layout(location = 0) in vec2 v_texcoord;
+layout(location = 0) out vec4 out_color;
 
-uniform vec2 size;
-uniform vec2 position;
-uniform float radius_top_left;
-uniform float radius_top_right;
-uniform float radius_bottom_left;
-uniform float radius_bottom_right;
+layout(set = 0, binding = 1, std140) uniform FragUBO {
+  vec4 color;
+  vec2 size;
+  vec2 position;
+  float radius_top_left;
+  float radius_top_right;
+  float radius_bottom_left;
+  float radius_bottom_right;
+  vec2 clip_size;
+  vec2 clip_position;
+  float clip_radius_top_left;
+  float clip_radius_top_right;
+  float clip_radius_bottom_left;
+  float clip_radius_bottom_right;
+  int clip_inside;
+  int umbriel_corner_shape;
+  int _pad0;
+  int _pad1;
+};
 
-uniform vec2 clip_size;
-uniform vec2 clip_position;
-uniform bool clip_inside;
-uniform float clip_radius_top_left;
-uniform float clip_radius_top_right;
-uniform float clip_radius_bottom_left;
-uniform float clip_radius_bottom_right;
-
-float corner_alpha(
-    vec2 size, vec2 position, bool is_cutout, float radius_tl, float radius_tr, float radius_bl, float radius_br
-);
+#include "corner_shape.glsl"
+#include "corner_alpha.frag"
 
 void main() {
   float quad_corner_alpha =
@@ -28,9 +33,9 @@ void main() {
 
   // Clipping
   float clip_corner_alpha = corner_alpha(
-      clip_size, clip_position, !clip_inside, clip_radius_top_left, clip_radius_top_right, clip_radius_bottom_left,
+      clip_size, clip_position, clip_inside == 0, clip_radius_top_left, clip_radius_top_right, clip_radius_bottom_left,
       clip_radius_bottom_right
   );
 
-  gl_FragColor = v_color * quad_corner_alpha * clip_corner_alpha;
+  out_color = color * quad_corner_alpha * clip_corner_alpha;
 }

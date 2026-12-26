@@ -302,7 +302,7 @@ namespace umbriel {
         const bool forceSoftware = environmentFlagEnabled("WLR_RENDERER_FORCE_SOFTWARE");
         if (forceSoftware) {
           kLog.error(
-              "WLR_RENDERER_FORCE_SOFTWARE=1 cannot guarantee DRM exclusions; refusing to enumerate EGL devices"
+              "WLR_RENDERER_FORCE_SOFTWARE=1 cannot be used with DRM exclusions"
           );
           return nullptr;
         }
@@ -711,7 +711,7 @@ namespace umbriel {
         kLog.error("the primary DRM backend did not expose a renderer device");
         return nullptr;
       }
-      // The explicit GBM constructor skips automatic renderer discovery, which could open excluded GPUs.
+      // Require the primary DRM device so a software fallback cannot satisfy the identity check.
       wlr_renderer* renderer = fx_renderer_create_with_drm_fd_gbm(fd);
       if (renderer == nullptr) {
         return nullptr;
@@ -917,7 +917,6 @@ namespace umbriel {
   wlr_renderer* BackendManager::createRenderer() {
     wlr_renderer* renderer = m_impl->createRenderer();
     if (renderer != nullptr) {
-      fx_renderer_set_nvidia_sync_workaround(renderer, config().general.nvidiaSyncWorkaround);
       fx_renderer_set_corner_shape(
           renderer,
           config().appearance.cornerShape == CornerShape::Circular ? FX_CORNER_SHAPE_CIRCULAR : FX_CORNER_SHAPE_SMOOTH

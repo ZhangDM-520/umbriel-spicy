@@ -47,7 +47,8 @@ jobs:
               apk add --no-cache \
                 bash build-base ccache dbus just meson pkgconf samurai su-exec \
                 cairo-dev libpng-dev libdisplay-info-dev libei-dev libxcb-dev "libxkbcommon-dev>=1.10.0" nlohmann-json pango-dev tomlplusplus-dev \
-                wayland-dev wayland-protocols wlroots0.20-dev
+                wayland-dev wayland-protocols wlroots0.20-dev \
+                vulkan-loader-dev vulkan-headers spirv-headers shaderc-dev glslang-progs mesa-vulkan-swrast
               # The session bus needs a passwd entry for the runner that owns the workspace.
               addgroup -g "$CI_GID" ci
               adduser -D -u "$CI_UID" -G ci ci

@@ -59,6 +59,9 @@ static bool test_workspace_reveal(struct fixture* fixture) {
     fx_effect_shader_unref(wipe);
     return false;
   }
+  const struct wlr_render_rect_options red_paint = {
+      .box = {.width = 16, .height = 16}, .color = {.r = 1, .a = 1}, .blend_mode = WLR_RENDER_BLEND_MODE_NONE
+  };
   struct wlr_render_pass* paint = wlr_renderer_begin_buffer_pass(fixture->renderer, client, NULL);
   if (!check(paint != NULL, "sampled client paint pass")) {
     wlr_buffer_drop(client);
@@ -66,12 +69,26 @@ static bool test_workspace_reveal(struct fixture* fixture) {
     fx_effect_shader_unref(wipe);
     return false;
   }
-  wlr_render_pass_add_rect(
-      paint,
-      &(struct wlr_render_rect_options){
-          .box = {.width = 16, .height = 16}, .color = {.r = 1, .a = 1}, .blend_mode = WLR_RENDER_BLEND_MODE_NONE
-      }
-  );
+  struct fx_render_pass* aborted = fx_get_render_pass(paint);
+  struct fx_vk_image* image = &aborted->buffer->image;
+  VkImageLayout previous_layout = image->layout;
+  bool previous_foreign_owner = image->foreign_owned;
+  wlr_render_pass_add_rect(paint, &red_paint);
+  bool ok = check(image->layout != previous_layout, "draw records a new layout");
+  aborted->require_animation_success = true;
+  aborted->animation_failed = true;
+  ok &= check(!wlr_render_pass_submit(paint), "strict pass rejects the failed draw");
+  ok &= check(image->layout == previous_layout && image->foreign_owned == previous_foreign_owner,
+              "discard restores the source layout and ownership");
+
+  paint = wlr_renderer_begin_buffer_pass(fixture->renderer, client, NULL);
+  if (!check(paint != NULL, "sampled client paint can be retried")) {
+    wlr_buffer_drop(client);
+    wlr_scene_node_destroy(&scene->tree.node);
+    fx_effect_shader_unref(wipe);
+    return false;
+  }
+  wlr_render_pass_add_rect(paint, &red_paint);
   bool painted = wlr_render_pass_submit(paint);
   struct wlr_scene_buffer* sampled = wlr_scene_buffer_create(a, client);
   wlr_buffer_drop(client);
@@ -86,7 +103,7 @@ static bool test_workspace_reveal(struct fixture* fixture) {
   wlr_scene_node_set_animation(&b->node, FX_SLOT_WORKSPACES, wipe, &to);
   wlr_scene_node_set_animation_isolation(&a->node, FX_SLOT_WORKSPACES, a);
   wlr_scene_node_set_animation_isolation(&b->node, FX_SLOT_WORKSPACES, b);
-  bool ok = check(painted, "sampled client paint submits");
+  ok &= check(painted, "sampled client paint submits");
   ok &= reveal_pixel(fixture, output, 6, 0, 255, 0, "blur retains shared backdrop without outgoing red");
   ok &= reveal_pixel(fixture, output, 12, 255, 0, 0, "outgoing half survives isolation scratch capture");
   wlr_scene_node_set_enabled(&lower->node, true);

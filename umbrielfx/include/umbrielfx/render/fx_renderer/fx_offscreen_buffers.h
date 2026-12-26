@@ -60,10 +60,6 @@ struct fx_offscreen_buffers {
   // Allocator of the output the buffers belong to
   struct wlr_allocator* allocator;
 
-  // Nearest-filtered spectrum, allocated only for an audio-reading shader.
-  unsigned audio_texture;
-  uint8_t audio_bands[FX_AUDIO_BANDS];
-
   // Encoded SDR composition shared by blur frames.
   struct fx_framebuffer* sdr_composition_buffer;
   bool sdr_composition_valid;

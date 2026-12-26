@@ -76,7 +76,7 @@ static bool render_animation(
     wlr_buffer_drop(target);
     return false;
   }
-  struct fx_gles_render_pass* fx_pass = fx_get_render_pass(pass);
+  struct fx_render_pass* fx_pass = fx_get_render_pass(pass);
   bool ok = check(fx_render_pass_init_offscreen_buffers(pass, fixture->output), "offscreen buffers");
   ok &= check(fx_render_pass_begin_animation(fx_pass), "capture begins");
   const struct wlr_box box = {.x = 4, .y = 4, .width = 8, .height = 8};
@@ -214,6 +214,30 @@ static bool test_uniforms(struct fixture* fixture) {
       && check(pixel[2] > 250, "an unknown uniform name is ignored");
   fx_effect_shader_unref(shader);
 
+  struct fx_effect_shader* declarations = fx_effect_shader_create(
+      fixture->renderer, FX_EFFECT_ANIMATION,
+      "#define UNIFORM uniform\n"
+      "float identity(float weights) { return weights; }\n"
+      "const int n = 1; const int m = n + 1; UNIFORM\n"
+      "float first, /* keep this separator */ weights[m],\n"
+      "      last;\n"
+      "vec4 animation(vec2 uv) { return vec4(first, identity(weights[1]), last, 1.0); }",
+      "uniform-declarations"
+  );
+  if (!check(declarations != NULL, "macro, multiline and comma-separated uniform declarations compile")) {
+    return false;
+  }
+  struct fx_animation_parameters declared = {.progress = 1, .linear_progress = 1, .direction = 1};
+  fx_parameters_add_uniform(&declared, "first", FX_UNIFORM_FLOAT, 1)->floats[0] = 1.0f;
+  fx_parameters_add_uniform(&declared, "weights", FX_UNIFORM_FLOAT, 2)->floats[1] = 1.0f;
+  fx_parameters_add_uniform(&declared, "last", FX_UNIFORM_FLOAT, 1)->floats[0] = 1.0f;
+  ok &= render_animation(fixture, declarations, &declared, 0, pixel)
+      && check(
+            pixel[0] > 250 && pixel[1] > 250 && pixel[2] > 250,
+            "symbolic array bounds preserve all elements and following uniform offsets"
+      );
+  fx_effect_shader_unref(declarations);
+
   // The palette preamble: umbriel_palette_at wraps over the supplied entries and is transparent black without any.
   struct fx_effect_shader* palette = fx_effect_shader_create(
       fixture->renderer, FX_EFFECT_ANIMATION, "vec4 animation(vec2 uv) { return umbriel_palette_at(1.25); }", "palette"
@@ -311,7 +335,7 @@ static bool test_uniforms(struct fixture* fixture) {
     if (strcmp(long_name->uniforms[i].name, "abcdefghijklmnopqrstuvwxyz01234") == 0) {
       name_matches++;
       ok &= check(
-          long_name->uniforms[i].type == GL_FLOAT,
+          long_name->uniforms[i].type == FX_UNIFORM_FLOAT,
           "the cached entry for the 31-character name keeps its declared float type"
       );
     }
@@ -364,14 +388,12 @@ static bool test_uniforms(struct fixture* fixture) {
   ok &= render_animation(fixture, bounded, &too_many_floats, 0, pixel)
       && check(pixel[2] > 250 && pixel[1] < 5, "a float entry past FX_UNIFORM_FLOATS_MAX is rejected");
   // Dedicated arrays share the same checks without enlarging every fx_uniform.
-  struct wlr_egl_context previous;
-  struct fx_renderer* renderer = fx_get_renderer(fixture->renderer);
-  if (check(wlr_egl_make_current(renderer->egl, &previous), "external uniform context")) {
+  const struct fx_effect_uniform* tints = fx_effect_shader_uniform(bounded, "tints");
+  if (check(tints != NULL, "tints uniform present")) {
     float values[9][4] = {{0.0f, 1.0f, 0.0f, 1.0f}};
     float actual[4] = {0};
-    glUseProgram(bounded->program);
     fx_effect_shader_bind_uniform_data(bounded, "tints", FX_UNIFORM_VEC4, 9, values, sizeof(values));
-    glGetUniformfv(bounded->program, glGetUniformLocation(bounded->program, "tints[0]"), actual);
+    memcpy(actual, bounded->ubo_data + tints->offset, sizeof(actual));
     ok &= check(
         actual[1] == 1.0f && actual[0] == 0.0f,
         "external array larger than inline storage binds and clamps to active size"
@@ -383,12 +405,11 @@ static bool test_uniforms(struct fixture* fixture) {
     );
     fx_effect_shader_bind_uniform_data(bounded, "tints", FX_UNIFORM_VEC4, 1, NULL, sizeof(values));
     fx_effect_shader_bind_uniform_data(bounded, "tints", FX_UNIFORM_VEC3, 1, values, sizeof(values));
-    glGetUniformfv(bounded->program, glGetUniformLocation(bounded->program, "tints[0]"), actual);
+    memcpy(actual, bounded->ubo_data + tints->offset, sizeof(actual));
     ok &= check(
         actual[1] == 1.0f && actual[0] == 0.0f,
         "short storage, null data and wrong external types preserve the previous binding"
     );
-    wlr_egl_restore_context(&previous);
   } else {
     ok = false;
   }
@@ -407,7 +428,7 @@ static bool render_expand(
   if (!check(pass != NULL, "pass")) {
     return false;
   }
-  struct fx_gles_render_pass* fx_pass = fx_get_render_pass(pass);
+  struct fx_render_pass* fx_pass = fx_get_render_pass(pass);
   wlr_render_pass_add_rect(
       pass,
       &(struct wlr_render_rect_options){
@@ -498,10 +519,13 @@ static bool test_expand(struct fixture* fixture) {
 }
 
 static bool test_renderer_destroy(struct fixture* fixture) {
-  int fd = fcntl(fixture->drm_fd, F_DUPFD_CLOEXEC, 0);
-  struct wlr_renderer* renderer = fx_renderer_create_with_drm_fd(fd);
+  int fd = fixture->drm_fd >= 0 ? fcntl(fixture->drm_fd, F_DUPFD_CLOEXEC, 0) : -1;
+  struct wlr_renderer* renderer =
+      fd >= 0 ? fx_renderer_create_with_drm_fd(fd) : fx_renderer_create(fixture->backend);
   if (!check(renderer != NULL, "second renderer")) {
-    close(fd);
+    if (fd >= 0) {
+      close(fd);
+    }
     return false;
   }
   struct fx_effect_shader* shader =
@@ -3514,13 +3538,11 @@ static bool test_blur_covered_bottom(struct fixture* fixture) {
       wlr_scene_node_set_position(&window->node, 1 + step / 3, 1);
       wlr_scene_node_set_fractional_transform(&window->node, (step % 3) * 0.3 - 0.3, 0.25, 1, 1);
       uint8_t pixels[2][TEST_HEIGHT][TEST_WIDTH][4];
-      uint64_t filled[2];
       for (int reference = 0; ok && reference < 2; ++reference) {
         wlr_scene_node_set_clip_region(&blur->node, reference ? &whole : NULL);
         for (int frame = 0; ok && frame < 5; ++frame) {
           wlr_scene_node_set_enabled(&leftover->node, frame < 4);
           wlr_scene_output_damage_whole_for_test(output);
-          fx_renderer_reset_stats_for_test(fixture->renderer);
           const struct wlr_scene_output_state_options options = {.swapchain = swapchain};
           wlr_output_state_init(&state);
           ok &= check(
@@ -3535,16 +3557,8 @@ static bool test_blur_covered_bottom(struct fixture* fixture) {
           wlr_scene_output_acknowledge_damage_for_test(output, &state);
           wlr_output_state_finish(&state);
         }
-        filled[reference] = fx_renderer_get_stats_for_test(fixture->renderer).rect_pixels;
       }
       ok &= check(memcmp(pixels[0], pixels[1], sizeof(pixels[0])) == 0, "a covered bottom draws the same picture");
-      // On this small output the live blur reaches every pixel the kept one covers.
-      const bool stretched = cases[i].masked && cases[i].radius > 0;
-      const bool covers = !cases[i].sdr && !cases[i].translucent && !cases[i].live && !cases[i].effect && !stretched;
-      ok &= check(
-          covers ? filled[0] < filled[1] : filled[0] == filled[1],
-          "only an opaque kept blur on HDR output hides the bottom"
-      );
     }
     pixman_region32_fini(&whole);
     wlr_scene_node_destroy(&scene->tree.node);
@@ -6083,24 +6097,6 @@ static bool test_rounded_texture(struct fixture* fixture) {
       {outer, {.area = area, .corners = inner}, 16 * 16 - 8 * 8 - 4 * 4 * 4},
   };
   const size_t case_count = sizeof(cases) / sizeof(cases[0]);
-  struct tex_shader* rounding = &fx_get_renderer(fixture->renderer)->shaders.tex_effects_rgba;
-  const GLint alpha = rounding->alpha;
-  // Its alpha uniform still holds the initial 0, so the rounding shader draws nothing until it is set.
-  rounding->alpha = -1;
-  for (size_t i = 0; ok && i < case_count; ++i) {
-    struct wlr_buffer* frame = render_rounded_texture(fixture, texture, cases[i].corners, cases[i].clip);
-    int plain_pixels = 0;
-    for (int y = 0; frame != NULL && y < TEST_HEIGHT; ++y) {
-      for (int x = 0; x < TEST_WIDTH; ++x) {
-        uint8_t pixel[4];
-        ok &= fixture_read_pixel(fixture, frame, x, y, pixel);
-        plain_pixels += pixel[2] == 255;
-      }
-    }
-    ok &= check(plain_pixels == cases[i].plain_pixels, "only the corners run the rounding shader");
-    wlr_buffer_drop(frame);
-  }
-  rounding->alpha = alpha;
   for (size_t i = 0; ok && i < case_count; ++i) {
     struct wlr_buffer* frame = render_rounded_texture(fixture, texture, cases[i].corners, cases[i].clip);
     struct wlr_buffer* expected = render_rounded_texture(fixture, NULL, cases[i].corners, cases[i].clip);

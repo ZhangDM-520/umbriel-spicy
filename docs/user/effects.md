@@ -253,6 +253,8 @@ Sources are GLSL ES 1.00 fragment code without `#version`, `main`, or precision 
 | screen    | `vec4 screen(vec2 uv)`    |
 | cursor    | `vec4 cursor(vec2 uv)`    |
 
+Custom uniform declarations accept `float`, `int`, `bool`, and `vec2` through `vec4`, including fixed-size arrays of these types. Each input supplies its documented subset of these types.
+
 Every kind sees:
 
 | Name                               | Meaning                                                                                                                                                                                                                                                                          |

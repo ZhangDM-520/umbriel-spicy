@@ -23,7 +23,7 @@ Direct project dependencies. Transitive dependencies are owned by their providin
 | Scene graph and effects | `umbrielfx` (blur, shadows, rounded corners; maintained in-tree)                                                                                                                                         |
 | Wayland core            | `wayland-server`, `wayland-client`, `wayland-protocols`, `wayland-scanner`                                                                                                                               |
 | Input                   | `libinput`, `xkbcommon >= 1.10.0`, `libeis >= 1.3`, `libsystemd` or `libelogind` (optional at runtime for the systemd-localed keymap and logind lock status)                                             |
-| Graphics                | `pixman`, `libdrm`, `libpng`, OpenGL via wlroots                                                                                                                                                         |
+| Graphics                | `pixman`, `libdrm`, `libpng`, Vulkan 1.3 (`vulkan`, SPIR-V headers, `shaderc`, `glslangValidator`)                                                                                                       |
 | Text                    | `cairo`, `pangocairo`                                                                                                                                                                                    |
 | Memory allocation       | `jemalloc` (optional, glibc)                                                                                                                                                                             |
 | Config                  | `tomlplusplus`                                                                                                                                                                                           |
@@ -257,7 +257,7 @@ src/
   config/     TOML parsing, resolution, reloads, and diagnostics
   core/       animation, logging, process, and resource helpers
   cli/        runtime inspection and command-line entry points
-umbrielfx/    in-tree scene graph and GLES2 renderer (C, hard fork of SceneFX)
+umbrielfx/    in-tree scene graph and Vulkan 1.3 renderer (C, hard fork of SceneFX)
 protocols/    vendored Wayland protocol XML
 data/         session desktop entry
 nix/          package and system integration modules
@@ -279,7 +279,7 @@ It is C compiled against wlroots' private struct layouts (`-DWLR_PRIVATE=`), so 
 It extends wlroots' scene structs, so a scene node is only valid if umbrielfx allocated it. Every scene helper that creates or destroys nodes therefore lives in `umbrielfx/types/scene/`, including the thin wrappers taken from wlroots (`surface.c`, `subsurface_tree.c`, `xdg_shell.c`, `layer_shell_v1.c`, `drag_icon.c`, `output_layout.c`). Never call a scene helper from `libwlroots`: it allocates a wlroots-sized node that umbrielfx then reads past the end of. Distributions that link wlroots with `-Bsymbolic-functions` (Debian, Ubuntu) bind those calls inside `libwlroots`, so nothing but `umbrielfx_scene_check_helpers()` catches it; it aborts startup if a helper resolves there.
 
 - Every struct in `umbrielfx/include/umbrielfx/types/wlr_scene.h` that wlroots also declares stays a strict prefix extension: fields Umbriel adds go after every wlroots field, never interleaved. `umbrielfx/tests/abi.c` enforces this.
-- The `wlr_scene_*`, `wlr_egl_*`, `wlr_color_transform_*`, and `wlr_matrix_*` symbols umbrielfx exports intentionally shadow `libwlroots`. Never rename them to an `umbrielfx_` prefix: calls under the wlroots names would then resolve to `libwlroots` and allocate wlroots-sized nodes that umbrielfx reads as larger ones.
+- The `wlr_scene_*`, `wlr_color_transform_*`, and `wlr_matrix_*` symbols umbrielfx exports intentionally shadow `libwlroots`. Never rename them to an `umbrielfx_` prefix: calls under the wlroots names would then resolve to `libwlroots` and allocate wlroots-sized nodes that umbrielfx reads as larger ones.
 - umbrielfx is pinned to one wlroots minor series. A wlroots bump means porting upstream `wlr_scene.c` changes by hand and re-reading the `wlr_scene.h` diff for new or moved struct fields.
 - `types/scene/wlr_scene.c` stays the upstream wlroots scene graph plus the hooks umbrielfx needs. An umbrielfx-only subsystem goes in its own file under `types/scene/` (as `effects.c`, `clip.c`, `render_animation.c` and the others do), with private declarations in `internal/types/scene/`.
 
@@ -300,7 +300,7 @@ just mode=release gpu-test    # from another build directory
 build-release/umbrielfx/umbrielfx-renderer-test /dev/dri/renderD128 /dev/dri/renderD129
 ```
 
-Every selected node must open and initialize or the run fails. The EGL and scene ABI checks need no GPU access. The compositor's `backend-manager` test checks native startup and hotplug filtering with simulated device I/O, without taking control of a seat.
+Every selected node must open and initialize or the run fails. The scene ABI check needs no GPU access. The compositor's `backend-manager` test checks native startup and hotplug filtering with simulated device I/O, without taking control of a seat.
 
 ## Debugging
 
@@ -321,7 +321,7 @@ just mode=asan check [filter] # harness checks, one instrumented compositor per 
 
 In asan mode those recipes prepend `abort_on_error=1:detect_leaks=0:halt_on_error=1` to `ASAN_OPTIONS`. A later key wins, so `ASAN_OPTIONS=detect_leaks=1 just mode=asan check overview/wheel` overrides one default and keeps the others.
 
-Leak detection is off because Mesa leaks its EGL display setup on every renderer teardown, under `dri2_initialize` below `wlr_egl_create_with_drm_fd`: about 400 KB in 7900 allocations when the compositor exits, and 115 KB in the umbrielfx color tests. Left on, every harness check fails at teardown with `compositor exited with status 1` and the 14 color tests abort. Enable it for the one scope you are chasing a leak in, and read past the `libEGL_mesa` frames.
+Leak detection is off because driver ICD teardown can leave allocations behind (previously Mesa's EGL display setup). Enable it for the one scope you are chasing a leak in, and read past driver ICD frames.
 
 Reports go to stderr, which for `just run asan` is the parent terminal. Where stderr is not readable, as in a session started by a display manager, redirect them: `ASAN_OPTIONS=log_path=/var/tmp/umbriel-asan just run asan` writes `/var/tmp/umbriel-asan.<pid>` instead.
 

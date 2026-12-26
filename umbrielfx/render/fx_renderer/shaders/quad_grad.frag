@@ -1,21 +1,26 @@
-#define LEN % d
+#version 450
+#extension GL_GOOGLE_include_directive : require
 
-precision highp float;
+#ifndef LEN
+#define LEN 16
+#endif
 
-varying vec4 v_color;
-varying vec2 v_texcoord;
+layout(location = 0) in vec2 v_texcoord;
+layout(location = 0) out vec4 out_color;
 
-uniform vec4 colors[LEN];
-uniform vec2 size;
-uniform float degree;
-uniform vec2 grad_box;
-uniform vec2 origin;
-uniform bool linear;
-uniform bool blend;
-uniform int count;
+layout(set = 0, binding = 1, std140) uniform FragUBO {
+  vec4 colors[LEN];
+  vec2 size;
+  vec2 grad_box;
+  vec2 origin;
+  float degree;
+  int linear;
+  int blend;
+  int count;
+  int _pad0;
+  int _pad1;
+};
 
-vec4 gradient(
-    vec4 colors[LEN], int count, vec2 size, vec2 grad_box, vec2 origin, float degree, bool linear, bool blend
-);
+#include "gradient.frag"
 
-void main() { gl_FragColor = gradient(colors, count, size, grad_box, origin, degree, linear, blend); }
+void main() { out_color = gradient(colors, count, size, grad_box, origin, degree, linear != 0, blend != 0); }

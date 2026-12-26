@@ -51,9 +51,13 @@ meson test -C build
 
 ## umbrielfx
 
-Umbriel's scene graph and GLES2 renderer live in `umbrielfx/`, a hard fork of [SceneFX](https://github.com/wlrfx/scenefx). It builds in-tree as a static archive and is not installed, so there is no `scenefx` package to satisfy.
+Umbriel's scene graph and Vulkan 1.3 renderer live in `umbrielfx/`, a hard fork of [SceneFX](https://github.com/wlrfx/scenefx). It builds in-tree as a static archive and is not installed, so there is no `scenefx` package to satisfy.
 
 An installed SceneFX package is not a substitute and is never consulted. If a distribution already ships SceneFX, the two are unrelated and can coexist.
+
+The Vulkan renderer advertises supported RGB(A) DMA-BUF formats and modifiers. Clients submitting video in multiplanar YUV formats such as NV12 or P010 need an RGB(A) conversion or another supported buffer format.
+
+An ICD without usable DMA-BUF render formats can drive a CPU-backed headless output. Umbriel’s built-in screenshot commands require DMA-BUF snapshots.
 
 The archive is linked as a whole so its internal utility symbols survive distribution-provided LTO and archive member pruning.
 
@@ -76,7 +80,7 @@ The archive is linked as a whole so its internal utility symbols survive distrib
 - nlohmann-json
 - xcb, xcb-icccm, xcb-ewmh, and xcb-shape
 - xcb-present, xcb-render, xcb-xfixes, xcb-xinput, xcb-xtest, and libei 1.3 or newer when the `tests` feature is enabled
-- EGL, GLES2, and GBM
+- Vulkan 1.3 loader and headers, SPIR-V headers, `shaderc`, `glslangValidator` (build-time SPIR-V compiler), and GBM
 - lcms2, optional (the single `lcms2` meson feature option gates both ICC paths); without it `umbrielfx` rejects client ICC profiles and keeps only its parametric color transforms, the compositor's ICC characterization for `color_profile` falls back to a warning plus the EDID chain, and `icc_v2_v4` is not advertised
 - jemalloc on glibc, optional
 
@@ -92,6 +96,7 @@ The canonical dependency declarations are in [`meson.build`](meson.build). Distr
 | `xdg-desktop-portal-umbriel`               | ScreenCast, Screenshot, and InputCapture portal backend                               |
 | A usable font stack                        | Internal overlays and configuration diagnostics                                       |
 | A Wayland-capable graphics and input stack | DRM or nested compositor operation through wlroots                                    |
+| A Vulkan 1.3 ICD                           | Hardware rendering; install Lavapipe (`vulkan-swrast`) for software/headless runs     |
 | `libsystemd`/`libelogind` 243+, optional   | Loaded at runtime for the systemd-localed keymap and the logind `LockedHint` property |
 
 `Xwayland` must be discoverable on `PATH`. It may be omitted when a package or installation deliberately disables Xwayland in the configuration.

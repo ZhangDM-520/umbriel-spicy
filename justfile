@@ -4,9 +4,9 @@ mode := "debug"
 build-dir := "build-" + mode
 prefix := "/usr/local"
 cpp-std := "c++23"
-# Defaults for asan mode. Leak detection is off: Mesa leaks its EGL setup on
-# every renderer teardown, which buries a real finding. A later key wins, so
-# ASAN_OPTIONS from the environment is appended and overrides these.
+# Defaults for asan mode. Leak detection is off: Mesa Vulkan ICDs leak setup
+# allocations on renderer teardown, which buries a real finding. A later key
+# wins, so ASAN_OPTIONS from the environment is appended and overrides these.
 asan-options := "abort_on_error=1:detect_leaks=0:halt_on_error=1"
 
 default:

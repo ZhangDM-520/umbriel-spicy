@@ -250,7 +250,6 @@ namespace umbriel {
       }
       applyConfig(result.effects);
       if (result.change.general) {
-        fx_renderer_set_nvidia_sync_workaround(m_renderer, config().general.nvidiaSyncWorkaround);
         if (m_xwayland != nullptr) {
           m_xwayland->updatePrimaryOutput();
         }

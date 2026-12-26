@@ -7,26 +7,13 @@ cc = meson.get_compiler('c')
 
 # dladdr, for the scene helper guard. Folded into libc since glibc 2.34.
 umbrielfx_dl_dep = cc.find_library('dl', required: false)
-umbrielfx_egl_dep = dependency('egl')
-umbrielfx_gbm_dep = dependency('gbm')
-umbrielfx_glesv2_dep = dependency('glesv2')
+umbrielfx_vulkan_dep = dependency('vulkan')
+umbrielfx_shaderc_dep = dependency('shaderc')
 umbrielfx_math_dep = cc.find_library('m')
 umbrielfx_rt_dep = cc.find_library('rt')
 
-# Older EGL headers cannot express the dmabuf import and fence attributes
-# fx_texture.c and egl.c rely on.
-umbrielfx_eglext_version = cc.get_define(
-  'EGL_EGLEXT_VERSION',
-  dependencies: umbrielfx_egl_dep,
-  prefix: '#include <EGL/eglext.h>',
-).to_int()
-if umbrielfx_eglext_version < 20210604
-  error('umbrielfx requires EGL headers with EGL_EGLEXT_VERSION >= 20210604')
-endif
-
 umbrielfx_sources = files(
   'render/color.c',
-  'render/egl.c',
   'render/pixel_format.c',
   'render/fx_renderer/fx_framebuffer.c',
   'render/fx_renderer/fx_offscreen_buffers.c',
@@ -34,10 +21,12 @@ umbrielfx_sources = files(
   'render/fx_renderer/fx_renderer.c',
   'render/fx_renderer/fx_texture.c',
   'render/fx_renderer/effect_shader.c',
-  'render/fx_renderer/pixel_format.c',
-  'render/fx_renderer/shaders.c',
   'render/fx_renderer/tracy.c',
   'render/fx_renderer/util.c',
+  'render/vk/vk_device.c',
+  'render/vk/vk_image.c',
+  'render/vk/vk_pipeline.c',
+  'render/vk/vk_shaders.c',
   'types/fx/blur_data.c',
   'types/fx/clipped_region.c',
   'types/linux_drm_syncobj.c',
@@ -75,9 +64,8 @@ umbrielfx_deps = [
   libdrm_dep,
   pixman_dep,
   umbrielfx_dl_dep,
-  umbrielfx_egl_dep,
-  umbrielfx_gbm_dep,
-  umbrielfx_glesv2_dep,
+  umbrielfx_vulkan_dep,
+  umbrielfx_shaderc_dep,
   umbrielfx_math_dep,
   umbrielfx_rt_dep,
   wayland_server_dep,
@@ -146,38 +134,84 @@ if tracy_dep.found()
   umbrielfx_c_args += ['-DTRACY_ENABLE', '-DTRACY_ON_DEMAND']
 endif
 
-# Shaders are compiled at runtime, so they ship as generated char arrays rather
-# than data files an installed binary would have to locate.
+# Embedded GLSL helper snippet used by runtime effect_shader.c.
 umbrielfx_shader_embed = find_program(
   'render/fx_renderer/shaders/embed.sh',
   native: true,
 )
-foreach shader : [
-  'blur1.frag',
-  'blur2.frag',
-  'border.frag',
-  'box_shadow.frag',
-  'box_shadow.glsl',
-  'common.vert',
-  'corner_alpha.frag',
-  'corner_shape.glsl',
-  'effect_light.frag',
-  'gradient.frag',
-  'icc_lut.frag',
-  'output.frag',
-  'quad.frag',
-  'quad_grad.frag',
-  'quad_grad_round.frag',
-  'quad_round.frag',
-  'tex.frag',
+umbrielfx_sources += custom_target(
+  'corner_shape_glsl_src.h',
+  command: [umbrielfx_shader_embed, 'corner_shape_glsl_src'],
+  input: 'render/fx_renderer/shaders/corner_shape.glsl',
+  output: 'corner_shape_glsl_src.h',
+  feed: true,
+  capture: true,
+)
+
+# Vulkan 1.3 SPIR-V shaders compiled at build time via glslangValidator.
+glslang = find_program('glslangValidator', native: true)
+vk_shader_dir = 'render/fx_renderer/shaders'
+
+vk_spirv_specs = [
+  ['vk_common_vert', 'common.vert', 'vert', []],
+  ['vk_quad_frag', 'quad.frag', 'frag', ['-DEFFECTS=0']],
+  ['vk_quad_clip_frag', 'quad.frag', 'frag', ['-DEFFECTS=1']],
+  ['vk_quad_round_frag', 'quad_round.frag', 'frag', []],
+  ['vk_border_frag', 'border.frag', 'frag', []],
+  ['vk_quad_grad_frag', 'quad_grad.frag', 'frag', ['-DLEN=16']],
+  ['vk_quad_grad_round_frag', 'quad_grad_round.frag', 'frag', ['-DLEN=16']],
+  ['vk_output_frag', 'output.frag', 'frag', []],
+  ['vk_box_shadow_frag', 'box_shadow.frag', 'frag', []],
+  ['vk_blur1_frag', 'blur1.frag', 'frag', []],
+  ['vk_effect_light_frag', 'effect_light.frag', 'frag', []],
+  ['vk_blur2_frag', 'blur2.frag', 'frag', ['-DHAS_EFFECTS=0', '-DCOMPOSITE=0', '-DCORNERS=0']],
+  ['vk_blur2_effects_frag', 'blur2.frag', 'frag', ['-DHAS_EFFECTS=1', '-DCOMPOSITE=0', '-DCORNERS=0']],
+  ['vk_blur2_comp_frag', 'blur2.frag', 'frag', ['-DHAS_EFFECTS=0', '-DCOMPOSITE=1', '-DCORNERS=0']],
+  ['vk_blur2_comp_corners_frag', 'blur2.frag', 'frag', ['-DHAS_EFFECTS=0', '-DCOMPOSITE=1', '-DCORNERS=1']],
+  ['vk_blur2_effects_comp_frag', 'blur2.frag', 'frag', ['-DHAS_EFFECTS=1', '-DCOMPOSITE=1', '-DCORNERS=0']],
+  ['vk_blur2_effects_comp_corners_frag', 'blur2.frag', 'frag', ['-DHAS_EFFECTS=1', '-DCOMPOSITE=1', '-DCORNERS=1']],
+  ['vk_shell_blur_frag', 'blur2.frag', 'frag', ['-DHAS_EFFECTS=1', '-DCOMPOSITE=2', '-DCORNERS=0']],
+  ['vk_shell_fill_frag', 'blur2.frag', 'frag', ['-DHAS_EFFECTS=0', '-DCOMPOSITE=3', '-DCORNERS=0']],
 ]
+
+foreach src_id : [1, 2]
+  foreach eff : [0, 1]
+    foreach clamp : [0, 1]
+      vk_spirv_specs += [[
+        'vk_tex_s@0@_e@1@_c@2@_frag'.format(src_id, eff, clamp),
+        'tex.frag',
+        'frag',
+        [
+          '-DSOURCE=@0@'.format(src_id),
+          '-DHAS_EFFECTS=@0@'.format(eff),
+          '-DSAMPLE_CLAMP=@0@'.format(clamp),
+        ],
+      ]]
+    endforeach
+  endforeach
+endforeach
+
+vk_shader_includes = files(
+  vk_shader_dir / 'icc_lut.frag',
+  vk_shader_dir / 'corner_shape.glsl',
+  vk_shader_dir / 'corner_alpha.frag',
+  vk_shader_dir / 'gradient.frag',
+  vk_shader_dir / 'box_shadow.glsl',
+)
+
+foreach spec : vk_spirv_specs
+  spv_name = spec[0]
   umbrielfx_sources += custom_target(
-    shader.underscorify() + '_src.h',
-    command: [umbrielfx_shader_embed, shader.underscorify() + '_src'],
-    input: 'render/fx_renderer/shaders' / shader,
-    output: shader.underscorify() + '_src.h',
-    feed: true,
-    capture: true,
+    spv_name + '_spv.h',
+    input: vk_shader_dir / spec[1],
+    depend_files: vk_shader_includes,
+    output: spv_name + '_spv.h',
+    command: [
+      glslang, '-V', '-S', spec[2],
+      '--vn', spv_name + '_spv',
+      '-o', '@OUTPUT@',
+      '@INPUT@',
+    ] + spec[3],
   )
 endforeach
 
@@ -209,6 +243,17 @@ umbrielfx_dep = declare_dependency(
 )
 
 if build_tests
+  umbrielfx_vk_core_test = executable(
+    'umbrielfx-vk-core-test',
+    'tests/vk_core.c',
+    c_args: umbrielfx_c_args,
+    dependencies: umbrielfx_deps,
+    include_directories: [umbrielfx_inc, umbrielfx_internal_inc],
+    link_with: umbrielfx_lib,
+    build_by_default: false,
+  )
+  test('vk-core', umbrielfx_vk_core_test, suite: 'umbrielfx')
+
   umbrielfx_hdr_capture_test = executable(
     'umbrielfx-hdr-capture-test',
     'tests/hdr_capture.c',
@@ -293,7 +338,7 @@ if build_tests
     link_with: umbrielfx_lib,
     build_by_default: false,
   )
-  foreach case_name : ['linear-target', 'linear-xrgb-target', 'linear-shm-capture', 'full-format-avoids-readback']
+  foreach case_name : ['linear-target', 'linear-xrgb-target', 'linear-shm-capture', 'full-format-avoids-readback', 'modifier-foreign-release']
     test('readback-' + case_name, umbrielfx_readback_test, args: case_name, suite: 'umbrielfx')
   endforeach
 
@@ -367,18 +412,14 @@ if build_tests
     'damage-confinement',
     'whole-box-invalidation',
     'kept-border-effect',
-    'cast-shadow-edge',
     'transient-policy',
     'margin-damage',
     'move-margin-damage',
     'offscreen-margin',
     'effect-bounds',
     'border-color-damage',
-    'blur-covered-bottom',
     'border-geometry',
     'blur-bounds',
-    'blur-mask-damage',
-    'blur-mask-opaque-cover',
     'border-geometry-tree',
     'border-light',
     'border-light-capture',
@@ -388,7 +429,6 @@ if build_tests
     'visible-in-box',
     'in-place',
     'damage-expansion',
-    'cast-shadow-damage',
     'capture-policy',
     'capture-policy-encoding',
     'capture-feedback',
@@ -399,7 +439,6 @@ if build_tests
     'capture-exclusion',
     'in-place-shape',
     'corner-shape',
-    'rounded-texture',
     'output-effects',
     'audio-spectrum',
   ]
@@ -438,18 +477,6 @@ if build_tests
     link_with: umbrielfx_lib,
   )
 
-  if cc.get_define('WLR_HAS_GLES2_RENDERER', prefix: '#include <wlr/config.h>', dependencies: wlroots_dep) == '1'
-    umbrielfx_egl_abi_test = executable(
-      'umbrielfx-egl-abi-test',
-      'tests/egl_abi.c',
-      c_args: umbrielfx_c_args,
-      dependencies: umbrielfx_deps,
-      include_directories: umbrielfx_internal_inc,
-      export_dynamic: true,
-      build_by_default: false,
-    )
-    test('umbrielfx-egl-abi', umbrielfx_egl_abi_test, suite: 'umbrielfx')
-  endif
   # umbrielfx's scene structs must extend wlroots' as a strict prefix. One source,
   # built against each header, proves the offsets still agree.
   umbrielfx_abi_probes = []

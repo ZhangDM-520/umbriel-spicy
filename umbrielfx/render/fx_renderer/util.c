@@ -59,7 +59,7 @@ bool open_preferred_drm_fd(struct wlr_backend* backend, int* drm_fd_ptr, bool* o
     return true;
   }
 
-  if (env_parse_bool("WLR_RENDERER_FORCE_SOFTWARE")) {
+  if (env_is_enabled("WLR_RENDERER_FORCE_SOFTWARE")) {
     *drm_fd_ptr = -1;
     *own_drm_fd = false;
     return true;

@@ -1,13 +1,18 @@
-precision highp float;
+#version 450
 
-varying highp vec2 v_texcoord;
-uniform sampler2D tex;
+layout(location = 0) in vec2 v_texcoord;
+layout(location = 0) out vec4 out_color;
 
-uniform float radius;
-uniform vec2 halfpixel;
-uniform vec4 sample_bounds;
+layout(set = 0, binding = 1, std140) uniform FragUBO {
+  vec4 sample_bounds;
+  vec2 halfpixel;
+  float radius;
+  float _pad0;
+};
 
-vec4 sample_texel(vec2 uv) { return texture2D(tex, clamp(uv, sample_bounds.xy, sample_bounds.zw)); }
+layout(set = 0, binding = 2) uniform sampler2D tex;
+
+vec4 sample_texel(vec2 uv) { return texture(tex, clamp(uv, sample_bounds.xy, sample_bounds.zw)); }
 
 void main() {
   vec2 uv = v_texcoord * 2.0;
@@ -18,5 +23,5 @@ void main() {
   sum += sample_texel(uv + vec2(halfpixel.x, -halfpixel.y) * radius);
   sum += sample_texel(uv - vec2(halfpixel.x, -halfpixel.y) * radius);
 
-  gl_FragColor = sum / 8.0;
+  out_color = sum / 8.0;
 }

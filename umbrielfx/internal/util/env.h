@@ -12,6 +12,11 @@
 bool env_parse_bool(const char* option);
 
 /**
+ * Return true when an environment variable is set, non-empty, and not "0".
+ */
+bool env_is_enabled(const char* option);
+
+/**
  * Pick a choice from an environment variable.
  *
  * On success, the choice index is returned. On error, zero is returned.

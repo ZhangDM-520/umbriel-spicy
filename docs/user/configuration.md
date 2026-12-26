@@ -109,7 +109,6 @@ xwayland = true
 xwayland_native_resolution = false
 xwayland_xsettings = true
 xwayland_primary_output = ""
-nvidia_sync_workaround = true
 show_cheatsheet = true
 focus_on_activate = false
 attach_modal_dialogs = true
@@ -124,7 +123,7 @@ honor_restored_maximize = false
 | `xwayland_native_resolution` | bool         | `false`                   | Show outputs to X11 applications at their physical resolution, so they render sharp on scaled outputs. Changes require a restart.                                                          |
 | `xwayland_xsettings`         | bool         | `true`                    | Announce scale, cursor theme and desktop appearance to X11 applications through XSETTINGS. Turn it off to run your own XSETTINGS manager, such as `xsettingsd`. Changes require a restart. |
 | `xwayland_primary_output`    | string       | `""`                      | Connector or monitor identity to publish as the X11 primary monitor. Applies on reload. Empty leaves primary selection unmanaged.                                                          |
-| `nvidia_sync_workaround`     | bool         | `true`                    | Wait for GPU completion on composed NVIDIA outputs without explicit synchronization. Applies on reload. See [NVIDIA synchronization](#nvidia-synchronization).                             |
+| `nvidia_sync_workaround`     | bool         | `true`                    | Legacy GLES setting accepted for compatibility. It has no effect with Vulkan.                                                                                                              |
 | `show_cheatsheet`            | bool         | `true`                    | Show the keybind cheatsheet when Umbriel starts.                                                                                                                                           |
 | `focus_on_activate`          | bool         | `false`                   | Let application activation requests focus and reveal their target.                                                                                                                         |
 | `attach_modal_dialogs`       | bool         | `true`                    | Attach a modal dialog to its parent, so it follows the parent and holds its input. See [Dialogs](window-states.md#dialogs).                                                                |
@@ -153,15 +152,9 @@ Umbriel applies the choice on reload, when the monitor becomes available, and wh
 
 Output coordinates can be negative. Xwayland receives the layout translated to nonnegative coordinates, so the monitor at Umbriel's `[0, 0]` need not be at Xwayland's origin. `focus_at_startup` only places the cursor and does not select an X11 primary. Games that cache monitor information may need to be relaunched after changing the primary.
 
-### NVIDIA synchronization
-
-With `nvidia_sync_workaround = true`, Umbriel waits for GPU rendering to finish before presenting a composed output frame when the renderer uses the NVIDIA driver and the output has no explicit synchronization timeline. This can reduce flicker caused by unreliable implicit synchronization. Outputs with explicit synchronization continue to use GPU fences without this extra wait.
-
-Waiting can cause stuttering or frame drops, especially when rendering takes longer than a refresh interval. Set `nvidia_sync_workaround = false` to disable the workaround if it causes those symptoms; synchronization-related flicker may return. Changes apply to subsequent composed frames on reload and survive renderer recovery. Capture synchronization is independent of this setting.
-
 ## DRM devices
 
-Use `[drm]` only when Umbriel should leave a GPU unopened in a native session. Omit the section for automatic GPU discovery. Changes require a restart.
+Use `[drm]` to exclude GPUs from Umbriel’s native DRM backends and require the Vulkan renderer to match the selected GPU. Omit the section for automatic GPU discovery. Changes require a restart.
 
 ```toml
 [drm]
@@ -181,7 +174,7 @@ Umbriel does not bind or unbind PCI drivers. Configure that lifecycle in libvirt
 - GPU exclusions affect native sessions only.
 - Startup fails when no allowed GPU can initialize.
 - Secondary GPUs must support the primary GPU's DMA-BUF formats and modifiers.
-- Software rendering is incompatible with GPU exclusions.
+- Software rendering is incompatible with GPU exclusions. Vulkan driver discovery can probe additional devices. Umbriel rejects excluded GPU descriptors that remain open.
 - With exclusions, `WLR_BACKENDS` supports only `drm` and optional `libinput`.
 
 ## Environment

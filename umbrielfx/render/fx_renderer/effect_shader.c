@@ -1,11 +1,14 @@
 #include "corner_shape_glsl_src.h"
-#include "render/egl.h"
 #include "render/fx_renderer/corner_shape.h"
 #include "render/fx_renderer/effect.h"
 #include "render/fx_renderer/fx_renderer.h"
-#include "render/fx_renderer/shaders.h"
+#include "render/vk/vk_pipeline.h"
 
+#include <ctype.h>
 #include <math.h>
+#include <shaderc/shaderc.h>
+#include <spirv/unified1/spirv.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -13,56 +16,48 @@
 
 _Static_assert(FX_AUDIO_BANDS == 64, "audio shader coordinates require 64 bands");
 
-// Shared by every kind. Its names are the shared preamble contract.
-static const char kPreamble[] =
-    "precision highp float;\n"
-    // Some GPUs' native sin/cos return wrong values for large angles even at
-    // highp, so each argument is reduced to one revolution. A function-like macro
-    // does not re-expand itself, so every overload and constant use still works.
+static const char kHeader[] =
+    "#version 450\n"
+    "layout(location = 0) in vec2 v_texcoord;\n"
+    "layout(location = 0) out vec4 frag_color;\n"
+    "#define texture2D texture\n"
     "#define sin(x) sin(mod((x), 6.283185307179586))\n"
     "#define cos(x) cos(mod((x), 6.283185307179586))\n"
-    "varying vec2 v_texcoord;\n"
-    "uniform sampler2D umbriel_texture;\n"
-    "uniform sampler2D umbriel_incoming_texture;\n"
-    "uniform mat3 umbriel_sample_matrix;\n"
-    "uniform sampler2D umbriel_previous_texture;\n"
-    "uniform mat3 umbriel_previous_sample_matrix;\n"
-    "uniform vec2 umbriel_size;\n"
-    "uniform float umbriel_scale;\n"
-    "uniform float umbriel_time;\n"
-    "uniform sampler2D umbriel_audio_bands;\n"
-    "uniform float umbriel_audio_ready;\n"
+    "layout(set = 0, binding = 2) uniform sampler2D umbriel_texture;\n"
+    "layout(set = 0, binding = 3) uniform sampler2D umbriel_incoming_texture;\n"
+    "layout(set = 0, binding = 4) uniform sampler2D umbriel_previous_texture;\n"
+    "layout(set = 0, binding = 5) uniform sampler2D umbriel_audio_bands;\n"
+    "layout(set = 0, binding = 6) uniform sampler2D umbriel_raw_texture;\n"
+    "layout(set = 0, binding = 7) uniform sampler2D umbriel_blurred_texture;\n";
+
+static const char kPreambleHelpers[] =
     "float umbriel_audio_available() { return umbriel_audio_ready; }\n"
     "float umbriel_audio_entry(float index) {\n"
-    "  return texture2D(umbriel_audio_bands, vec2((index + 0.5) / 64.0, 0.5)).r;\n"
+    "  return texture(umbriel_audio_bands, vec2((index + 0.5) / 64.0, 0.5)).r;\n"
     "}\n"
     "float umbriel_audio_spectrum(float position) {\n"
     "  float index = clamp(position, 0.0, 1.0) * 63.0;\n"
     "  float low = floor(index);\n"
     "  return mix(umbriel_audio_entry(low), umbriel_audio_entry(min(low + 1.0, 63.0)), index - low);\n"
     "}\n"
-    "uniform vec2 umbriel_expand;\n"
-    "uniform vec4 umbriel_palette[4];\n"
-    "uniform int umbriel_palette_count;\n"
     "vec4 umbriel_sample(vec2 uv) {\n"
     "  if (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0)))) return vec4(0.0);\n"
     "  vec2 p = (vec3(uv, 1.0) * umbriel_sample_matrix).xy;\n"
     "  if (any(lessThan(p, vec2(0.0))) || any(greaterThan(p, vec2(1.0)))) return vec4(0.0);\n"
-    "  return texture2D(umbriel_texture, p);\n"
+    "  return texture(umbriel_texture, p);\n"
     "}\n"
     "vec4 umbriel_sample_incoming(vec2 uv) {\n"
     "  if (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0)))) return vec4(0.0);\n"
     "  vec2 p = (vec3(uv, 1.0) * umbriel_sample_matrix).xy;\n"
     "  if (any(lessThan(p, vec2(0.0))) || any(greaterThan(p, vec2(1.0)))) return vec4(0.0);\n"
-    "  return texture2D(umbriel_incoming_texture, p);\n"
+    "  return texture(umbriel_incoming_texture, p);\n"
     "}\n"
     "vec4 umbriel_sample_previous(vec2 uv) {\n"
     "  if (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0)))) return vec4(0.0);\n"
     "  vec2 p = (vec3(uv, 1.0) * umbriel_previous_sample_matrix).xy;\n"
     "  if (any(lessThan(p, vec2(0.0))) || any(greaterThan(p, vec2(1.0)))) return vec4(0.0);\n"
-    "  return texture2D(umbriel_previous_texture, p);\n"
+    "  return texture(umbriel_previous_texture, p);\n"
     "}\n"
-    // GLSL ES 1.00 indexes uniform arrays by constant expressions only, so the loop counter is the index.
     "vec4 umbriel_palette_at(float t) {\n"
     "  if (umbriel_palette_count <= 0) return vec4(0.0);\n"
     "  float span = float(umbriel_palette_count);\n"
@@ -79,18 +74,11 @@ static const char kPreamble[] =
     "  return mix(from, to, scaled - index);\n"
     "}\n";
 
-static const char kAnimationSection[] = "uniform float umbriel_progress;\n"
-                                        "uniform float umbriel_linear_progress;\n"
-                                        "uniform float umbriel_direction;\n"
-                                        "uniform vec4 umbriel_random_seed;\n"
-                                        "#define umbriel_clamped_progress clamp(umbriel_progress, 0.0, 1.0)\n";
-static const char kAnimationSuffix[] = "\nvoid main() { gl_FragColor = animation(v_texcoord); }\n";
+static const char kAnimationSection[] =
+    "#define umbriel_clamped_progress clamp(umbriel_progress, 0.0, 1.0)\n";
+static const char kAnimationSuffix[] = "\nvoid main() { frag_color = animation(v_texcoord); }\n";
 
-// Hole and radii describe the client rectangle inside the drawn rectangle. The
-// distance is signed logical pixels, negative inside the window.
 static const char kBorderSection[] =
-    "uniform vec4 umbriel_border_hole;\n"
-    "uniform vec4 umbriel_border_radius;\n"
     "float umbriel_border_distance(vec2 uv) {\n"
     "  vec2 half_size = umbriel_border_hole.zw * umbriel_size * 0.5;\n"
     "  vec2 p = (uv - umbriel_border_hole.xy) * umbriel_size - half_size;\n"
@@ -99,18 +87,13 @@ static const char kBorderSection[] =
     "  r = min(r, min(half_size.x, half_size.y));\n"
     "  return umbriel_rounded_rect_distance(p, half_size, r);\n"
     "}\n";
-// The client hole is always cut out of the result with one buffer pixel of antialiasing.
 static const char kBorderSuffix[] =
     "\nvoid main() {\n"
     "  vec4 c = border(v_texcoord);\n"
-    "  gl_FragColor = c * smoothstep(-0.5, 0.5, umbriel_border_distance(v_texcoord) * umbriel_scale);\n"
+    "  frag_color = c * smoothstep(-0.5, 0.5, umbriel_border_distance(v_texcoord) * umbriel_scale);\n"
     "}\n";
 
-// In-place kinds write back through the rounded mask of the drawn rectangle:
-// outside the corner arcs the original pixel is restored. The edge is one
-// buffer pixel soft, so straight edges keep every buffer pixel whole.
 static const char kMaskSection[] =
-    "uniform vec4 umbriel_corner_radius;\n"
     "float umbriel_mask(vec2 uv) {\n"
     "  vec2 half_size = umbriel_size * 0.5;\n"
     "  vec2 p = uv * umbriel_size - half_size;\n"
@@ -120,35 +103,23 @@ static const char kMaskSection[] =
     "  float d = umbriel_rounded_rect_distance(p, half_size, r);\n"
     "  return 1.0 - smoothstep(-0.5, 0.5, d * umbriel_scale);\n"
     "}\n";
-static const char kWindowSuffix[] = "uniform bool umbriel_apply_mask;\n"
-                                    "\nvoid main() { gl_FragColor = mix(umbriel_sample_backdrop(v_texcoord), "
-                                    "window(v_texcoord), umbriel_apply_mask ? umbriel_mask(v_texcoord) : 1.0); }\n";
-// These helpers deliberately allow UVs beyond the surface. The renderer supplies
-// valid scene support; only the available capture/output boundary is clamped.
+static const char kWindowSuffix[] =
+    "\nvoid main() { frag_color = mix(umbriel_sample_backdrop(v_texcoord), "
+    "window(v_texcoord), umbriel_apply_mask ? umbriel_mask(v_texcoord) : 1.0); }\n";
+
 static const char kBackdropSection[] =
-    "uniform sampler2D umbriel_raw_texture;\n"
-    "uniform mat3 umbriel_raw_sample_matrix;\n"
-    "uniform sampler2D umbriel_blurred_texture;\n"
-    "uniform mat3 umbriel_blurred_sample_matrix;\n"
-    "uniform vec4 umbriel_backdrop_bounds;\n"
-    "uniform vec4 umbriel_blurred_bounds;\n"
     "vec4 umbriel_sample_backdrop(vec2 uv) {\n"
     "  vec2 p = (vec3(uv, 1.0) * umbriel_raw_sample_matrix).xy;\n"
-    "  return texture2D(umbriel_raw_texture, clamp(p, umbriel_backdrop_bounds.xy, umbriel_backdrop_bounds.zw));\n"
+    "  return texture(umbriel_raw_texture, clamp(p, umbriel_backdrop_bounds.xy, umbriel_backdrop_bounds.zw));\n"
     "}\n"
     "vec4 umbriel_sample_blurred(vec2 uv) {\n"
     "  vec2 p = (vec3(uv, 1.0) * umbriel_blurred_sample_matrix).xy;\n"
-    "  return texture2D(umbriel_blurred_texture, clamp(p, umbriel_blurred_bounds.xy, umbriel_blurred_bounds.zw));\n"
+    "  return texture(umbriel_blurred_texture, clamp(p, umbriel_blurred_bounds.xy, umbriel_blurred_bounds.zw));\n"
     "}\n";
-static const char kBackdropSuffix[] = "\nvoid main() { gl_FragColor = backdrop(v_texcoord); }\n";
-static const char kScreenSuffix[] = "\nvoid main() { gl_FragColor = screen(v_texcoord); }\n";
-// The cursor kind is in place too, so it needs the mask helper before its own uniform.
-static const char kCursorSection[] = "uniform vec2 umbriel_pointer;\n"
-                                     "uniform int umbriel_pointer_count;\n"
-                                     "uniform vec4 umbriel_pointer_history[8];\n"
-                                     "uniform vec4 umbriel_pointer_path[64];\n";
+static const char kBackdropSuffix[] = "\nvoid main() { frag_color = backdrop(v_texcoord); }\n";
+static const char kScreenSuffix[] = "\nvoid main() { frag_color = screen(v_texcoord); }\n";
 static const char kCursorSuffix[] =
-    "\nvoid main() { gl_FragColor = mix(umbriel_sample(v_texcoord), cursor(v_texcoord), umbriel_mask(v_texcoord)); }\n";
+    "\nvoid main() { frag_color = mix(umbriel_sample(v_texcoord), cursor(v_texcoord), umbriel_mask(v_texcoord)); }\n";
 
 static const char* kind_name(enum fx_effect_kind kind) {
   switch (kind) {
@@ -168,7 +139,6 @@ static const char* kind_name(enum fx_effect_kind kind) {
   return "effect";
 }
 
-// Two sections per kind: the second lets the cursor kind stack the mask helper and its pointer uniform.
 static void kind_sections(enum fx_effect_kind kind, const char** section, const char** extra, const char** suffix) {
   *extra = "";
   switch (kind) {
@@ -195,7 +165,6 @@ static void kind_sections(enum fx_effect_kind kind, const char** section, const 
     return;
   case FX_EFFECT_CURSOR:
     *section = kMaskSection;
-    *extra = kCursorSection;
     *suffix = kCursorSuffix;
     return;
   }
@@ -203,12 +172,32 @@ static void kind_sections(enum fx_effect_kind kind, const char** section, const 
   *suffix = "";
 }
 
+static void destroy_vk_resources(struct fx_effect_shader* shader) {
+  if (shader->renderer == NULL || shader->renderer->vk == NULL || shader->renderer->vk->dev == VK_NULL_HANDLE) {
+    return;
+  }
+  VkDevice dev = shader->renderer->vk->dev;
+  for (unsigned i = 0; i < shader->pipeline_count; i++) {
+    if (shader->pipelines[i].pipeline != VK_NULL_HANDLE) {
+      vkDestroyPipeline(dev, shader->pipelines[i].pipeline, NULL);
+      shader->pipelines[i].pipeline = VK_NULL_HANDLE;
+    }
+  }
+  free(shader->pipelines);
+  shader->pipelines = NULL;
+  shader->pipeline_count = 0;
+  shader->pipeline_cap = 0;
+  if (shader->frag_module != VK_NULL_HANDLE) {
+    vkDestroyShaderModule(dev, shader->frag_module, NULL);
+    shader->frag_module = VK_NULL_HANDLE;
+  }
+}
+
 static void effect_renderer_destroy(struct wl_listener* listener, void* data) {
+  (void)data;
   struct fx_effect_shader* shader = wl_container_of(listener, shader, destroy);
-  // Context destruction releases the GL program. Scene and config references
-  // may outlive that context, but may never use its object names again.
+  destroy_vk_resources(shader);
   shader->renderer = NULL;
-  shader->program = 0;
   wl_list_remove(&shader->destroy.link);
 }
 
@@ -286,60 +275,48 @@ void fx_effect_shader_unref(struct fx_effect_shader* shader) {
     return;
   }
   if (shader->renderer != NULL) {
-    struct wlr_egl_context previous;
-    if (wlr_egl_make_current(shader->renderer->egl, &previous)) {
-      glDeleteProgram(shader->program);
-      wlr_egl_restore_context(&previous);
-    }
+    destroy_vk_resources(shader);
     wl_list_remove(&shader->destroy.link);
   }
   for (unsigned i = 0; i < shader->pass_count; ++i) {
     fx_effect_shader_unref(shader->passes[i]);
   }
+  free(shader->pipelines);
   free(shader);
 }
 
-// Enumerates the linked program's active uniforms once. Array names come back
-// as "name[0]"; the cache stores the bare name so lookups match the config.
-static void cache_uniforms(struct fx_effect_shader* shader, const char* label) {
-  GLint active = 0;
-  glGetProgramiv(shader->program, GL_ACTIVE_UNIFORMS, &active);
-  // glGetActiveUniform truncates a name into the buffer and reports the
-  // truncated length, never bufSize or more, so a name that does not fit the
-  // cache entry must be measured in a larger scratch buffer first.
-  char scratch[256];
-  GLint i = 0;
-  for (; i < active && shader->uniform_count < FX_EFFECT_UNIFORM_CACHE; i++) {
-    struct fx_effect_uniform* uniform = &shader->uniforms[shader->uniform_count];
-    GLsizei length = 0;
-    GLint size = 0;
-    GLenum type = 0;
-    glGetActiveUniform(shader->program, (GLuint)i, sizeof(scratch), &length, &size, &type, scratch);
-    if (length <= 0) {
-      continue;
-    }
-    char* bracket = strchr(scratch, '[');
-    if (bracket != NULL) {
-      *bracket = '\0';
-    }
-    if (strlen(scratch) >= sizeof(uniform->name)) {
-      continue;
-    }
-    uniform->size = size;
-    uniform->type = type;
-    strcpy(uniform->name, scratch);
-    uniform->location = glGetUniformLocation(shader->program, uniform->name);
-    if (uniform->location < 0) {
-      continue;
-    }
-    shader->uniform_count++;
+VkPipeline fx_effect_shader_get_pipeline(
+    struct fx_effect_shader* shader, VkFormat color_format, enum fx_vk_blend_mode blend
+) {
+  if (shader == NULL || shader->renderer == NULL || shader->frag_module == VK_NULL_HANDLE) {
+    return VK_NULL_HANDLE;
   }
-  if (i < active) {
-    wlr_log(
-        WLR_ERROR, "Effect shader '%s' has more than %d active uniforms; %d are not cached and cannot be set", label,
-        FX_EFFECT_UNIFORM_CACHE, (int)(active - i)
-    );
+  for (unsigned i = 0; i < shader->pipeline_count; i++) {
+    if (shader->pipelines[i].format == color_format && shader->pipelines[i].blend == blend) {
+      return shader->pipelines[i].pipeline;
+    }
   }
+  if (shader->pipeline_count == shader->pipeline_cap) {
+    unsigned new_cap = shader->pipeline_cap == 0 ? 8 : shader->pipeline_cap * 2;
+    struct fx_effect_pipeline_entry* next = realloc(shader->pipelines, new_cap * sizeof(*next));
+    if (next == NULL) {
+      return VK_NULL_HANDLE;
+    }
+    shader->pipelines = next;
+    shader->pipeline_cap = new_cap;
+  }
+  VkPipeline pipe = fx_vk_create_graphics_pipeline(
+      shader->renderer->vk, shader->renderer->shaders.vert, shader->frag_module, color_format, blend
+  );
+  if (pipe == VK_NULL_HANDLE) {
+    return VK_NULL_HANDLE;
+  }
+  shader->pipelines[shader->pipeline_count++] = (struct fx_effect_pipeline_entry){
+      .format = color_format,
+      .blend = blend,
+      .pipeline = pipe,
+  };
+  return pipe;
 }
 
 const struct fx_effect_uniform* fx_effect_shader_uniform(const struct fx_effect_shader* shader, const char* name) {
@@ -377,24 +354,6 @@ bool fx_effect_shader_cacheable(const struct fx_effect_shader* shader) {
       && !fx_effect_shader_reads(shader, "umbriel_audio_ready");
 }
 
-static GLenum gl_type(enum fx_uniform_type type) {
-  switch (type) {
-  case FX_UNIFORM_FLOAT:
-    return GL_FLOAT;
-  case FX_UNIFORM_VEC2:
-    return GL_FLOAT_VEC2;
-  case FX_UNIFORM_VEC3:
-    return GL_FLOAT_VEC3;
-  case FX_UNIFORM_VEC4:
-    return GL_FLOAT_VEC4;
-  case FX_UNIFORM_INT:
-    return GL_INT;
-  case FX_UNIFORM_BOOL:
-    return GL_BOOL;
-  }
-  return 0;
-}
-
 void fx_effect_shader_bind_uniform_data(
     struct fx_effect_shader* shader, const char* name, enum fx_uniform_type type, unsigned element_count,
     const void* data, size_t data_bytes
@@ -406,7 +365,7 @@ void fx_effect_shader_bind_uniform_data(
   const unsigned components = fx_uniform_components(type);
   const size_t component_bytes = type == FX_UNIFORM_INT || type == FX_UNIFORM_BOOL ? sizeof(int32_t) : sizeof(float);
   const size_t capacity = data_bytes / component_bytes / components;
-  if (cached->type != gl_type(type) || element_count == 0 || element_count > capacity || data == NULL) {
+  if (cached->type != type || element_count == 0 || element_count > capacity || data == NULL) {
     if (!cached->warned) {
       cached->warned = true;
       wlr_log(
@@ -416,35 +375,24 @@ void fx_effect_shader_bind_uniform_data(
     }
     return;
   }
-  // Drivers drop array elements a program cannot reach, so the active size may be below the declared one.
-  const unsigned active_count = (unsigned)cached->size;
-  const GLsizei count = (GLsizei)(element_count < active_count ? element_count : active_count);
+  const unsigned active_count = cached->count;
+  const unsigned count = element_count < active_count ? element_count : active_count;
   if (element_count > active_count) {
     if (!cached->warned) {
       cached->warned = true;
       wlr_log(
-          WLR_INFO, "Effect shader '%s': uniform '%s' supplies %u elements, the program reads %d; binding %d",
-          shader->label, name, element_count, (int)cached->size, (int)cached->size
+          WLR_INFO, "Effect shader '%s': uniform '%s' supplies %u elements, the program reads %u; binding %u",
+          shader->label, name, element_count, active_count, active_count
       );
     }
   }
-  switch (type) {
-  case FX_UNIFORM_FLOAT:
-    glUniform1fv(cached->location, count, data);
-    break;
-  case FX_UNIFORM_VEC2:
-    glUniform2fv(cached->location, count, data);
-    break;
-  case FX_UNIFORM_VEC3:
-    glUniform3fv(cached->location, count, data);
-    break;
-  case FX_UNIFORM_VEC4:
-    glUniform4fv(cached->location, count, data);
-    break;
-  case FX_UNIFORM_INT:
-  case FX_UNIFORM_BOOL:
-    glUniform1iv(cached->location, count, data);
-    break;
+  const size_t elem_bytes = components * component_bytes;
+  const uint8_t* src = (const uint8_t*)data;
+  for (unsigned i = 0; i < count; i++) {
+    size_t dst_off = (size_t)cached->offset + (size_t)i * cached->stride;
+    if (dst_off + elem_bytes <= sizeof(shader->ubo_data)) {
+      memcpy(shader->ubo_data + dst_off, src + (size_t)i * elem_bytes, elem_bytes);
+    }
   }
 }
 
@@ -457,9 +405,6 @@ void fx_effect_shader_bind_uniform(struct fx_effect_shader* shader, const struct
   );
 }
 
-// Uniform state persists on a program between draws. Optional inputs a caller
-// leaves out must not inherit the previous instance's values, so the ones the
-// preamble declares (and that fillTimeUniforms may omit) are reset first.
 static void reset_optional_uniforms(struct fx_effect_shader* shader) {
   static const struct fx_uniform defaults[] = {
       {.name = "umbriel_palette_count", .type = FX_UNIFORM_INT, .count = 1},
@@ -470,8 +415,6 @@ static void reset_optional_uniforms(struct fx_effect_shader* shader) {
   }
 }
 
-// Screen programs may be shared by outputs. Custom numeric uniforms not
-// supplied by this draw must not inherit another output's or snapshot's values.
 static void reset_screen_uniforms(struct fx_effect_shader* shader, const struct fx_animation_parameters* parameters) {
   if (shader->kind != FX_EFFECT_SCREEN) {
     return;
@@ -482,25 +425,12 @@ static void reset_screen_uniforms(struct fx_effect_shader* shader, const struct 
     if (strncmp(cached->name, "umbriel_", 8) == 0 && strcmp(cached->name, "umbriel_live_available") != 0) {
       continue;
     }
-    enum fx_uniform_type type;
-    switch (cached->type) {
-    case GL_FLOAT:
-      type = FX_UNIFORM_FLOAT;
-      break;
-    case GL_FLOAT_VEC2:
-      type = FX_UNIFORM_VEC2;
-      break;
-    case GL_FLOAT_VEC3:
-      type = FX_UNIFORM_VEC3;
-      break;
-    case GL_FLOAT_VEC4:
-      type = FX_UNIFORM_VEC4;
-      break;
-    default:
+    enum fx_uniform_type type = cached->type;
+    if (type != FX_UNIFORM_FLOAT && type != FX_UNIFORM_VEC2 && type != FX_UNIFORM_VEC3 && type != FX_UNIFORM_VEC4) {
       continue;
     }
     const unsigned capacity = FX_UNIFORM_FLOATS_MAX / fx_uniform_components(type);
-    const unsigned count = (unsigned)cached->size < capacity ? (unsigned)cached->size : capacity;
+    const unsigned count = cached->count < capacity ? cached->count : capacity;
     bool supplied = false;
     for (unsigned j = 0; j < parameters->uniform_count && j < FX_UNIFORMS_MAX; j++) {
       const struct fx_uniform* uniform = &parameters->uniforms[j];
@@ -528,6 +458,437 @@ void fx_effect_shader_bind_parameters(
   }
 }
 
+// std140 UBO builder for built-in + hoisted user uniforms.
+struct ubo_builder {
+  struct fx_effect_shader* shader;
+  char glsl[8192];
+  size_t glsl_len;
+  uint32_t offset;
+  bool overflow;
+};
+
+static uint32_t align_up(uint32_t val, uint32_t align) {
+  return (val + align - 1) & ~(align - 1);
+}
+
+static void ubo_append_glsl(struct ubo_builder* b, const char* fmt, ...) {
+  va_list ap;
+  va_start(ap, fmt);
+  if (b->glsl_len < sizeof(b->glsl)) {
+    int n = vsnprintf(b->glsl + b->glsl_len, sizeof(b->glsl) - b->glsl_len, fmt, ap);
+    if (n > 0) {
+      size_t rem = sizeof(b->glsl) - b->glsl_len - 1;
+      if ((size_t)n > rem) {
+        b->overflow = true;
+      } else {
+        b->glsl_len += (size_t)n;
+      }
+    }
+  }
+  va_end(ap);
+}
+
+static void ubo_add_mat3(struct ubo_builder* b, const char* name) {
+  b->offset = align_up(b->offset, 16);
+  ubo_append_glsl(b, "  mat3 %s;\n", name);
+  b->offset += 48; // 3 columns * 16 bytes in std140
+}
+
+static const char* uniform_type_glsl(enum fx_uniform_type type) {
+  switch (type) {
+  case FX_UNIFORM_FLOAT:
+    return "float";
+  case FX_UNIFORM_VEC2:
+    return "vec2";
+  case FX_UNIFORM_VEC3:
+    return "vec3";
+  case FX_UNIFORM_VEC4:
+    return "vec4";
+  case FX_UNIFORM_INT:
+    return "int";
+  case FX_UNIFORM_BOOL:
+    return "bool";
+  }
+  return "float";
+}
+
+static void ubo_add_field(
+    struct ubo_builder* b, const char* name, enum fx_uniform_type type, unsigned count, bool is_array, bool register_cache
+) {
+  uint32_t align = 4;
+  uint32_t elem_size = 4;
+  switch (type) {
+  case FX_UNIFORM_FLOAT:
+  case FX_UNIFORM_INT:
+  case FX_UNIFORM_BOOL:
+    align = 4;
+    elem_size = 4;
+    break;
+  case FX_UNIFORM_VEC2:
+    align = 8;
+    elem_size = 8;
+    break;
+  case FX_UNIFORM_VEC3:
+    align = 16;
+    elem_size = 12;
+    break;
+  case FX_UNIFORM_VEC4:
+    align = 16;
+    elem_size = 16;
+    break;
+  }
+  uint32_t stride = is_array ? 16 : elem_size;
+  if (is_array) {
+    align = 16;
+  }
+  b->offset = align_up(b->offset, align);
+  uint32_t field_off = b->offset;
+  uint64_t size = is_array ? (uint64_t)stride * count : (uint64_t)elem_size;
+  if (size > (uint64_t)UINT32_MAX - b->offset || (uint64_t)b->offset + size > sizeof(b->shader->ubo_data)) {
+    b->overflow = true;
+    return;
+  }
+  if (is_array) {
+    ubo_append_glsl(b, "  %s %s[%u];\n", uniform_type_glsl(type), name, count);
+    b->offset += (uint32_t)size;
+  } else {
+    ubo_append_glsl(b, "  %s %s;\n", uniform_type_glsl(type), name);
+    b->offset += elem_size;
+  }
+  if (register_cache && b->shader->uniform_count < FX_EFFECT_UNIFORM_CACHE && strlen(name) < FX_UNIFORM_NAME_MAX) {
+    struct fx_effect_uniform* u = &b->shader->uniforms[b->shader->uniform_count++];
+    memset(u, 0, sizeof(*u));
+    strcpy(u->name, name);
+    u->type = type;
+    u->count = count;
+    u->offset = field_off;
+    u->stride = stride;
+  }
+}
+
+static bool parse_uniform_type(const char* tok, enum fx_uniform_type* out) {
+  if (strcmp(tok, "float") == 0) {
+    *out = FX_UNIFORM_FLOAT;
+    return true;
+  }
+  if (strcmp(tok, "vec2") == 0) {
+    *out = FX_UNIFORM_VEC2;
+    return true;
+  }
+  if (strcmp(tok, "vec3") == 0) {
+    *out = FX_UNIFORM_VEC3;
+    return true;
+  }
+  if (strcmp(tok, "vec4") == 0) {
+    *out = FX_UNIFORM_VEC4;
+    return true;
+  }
+  if (strcmp(tok, "int") == 0) {
+    *out = FX_UNIFORM_INT;
+    return true;
+  }
+  if (strcmp(tok, "bool") == 0) {
+    *out = FX_UNIFORM_BOOL;
+    return true;
+  }
+  return false;
+}
+
+static char* strip_glsl_comments(const char* source) {
+  size_t len = strlen(source);
+  char* out = malloc(len + 1);
+  if (out == NULL) {
+    return NULL;
+  }
+  size_t i = 0;
+  while (i < len) {
+    if (source[i] == '/' && i + 1 < len && source[i + 1] == '/') {
+      out[i++] = ' ';
+      out[i++] = ' ';
+      while (i < len && source[i] != '\n') {
+        out[i++] = ' ';
+      }
+    } else if (source[i] == '/' && i + 1 < len && source[i + 1] == '*') {
+      out[i++] = ' ';
+      out[i++] = ' ';
+      while (i < len) {
+        if (source[i] == '*' && i + 1 < len && source[i + 1] == '/') {
+          out[i++] = ' ';
+          out[i++] = ' ';
+          break;
+        }
+        out[i] = source[i] == '\n' ? '\n' : ' ';
+        i++;
+      }
+    } else {
+      out[i] = source[i];
+      i++;
+    }
+  }
+  out[len] = '\0';
+  return out;
+}
+
+static bool source_mentions(const char* src, const char* ident) {
+  size_t len = strlen(ident);
+  const char* p = src;
+  while ((p = strstr(p, ident)) != NULL) {
+    bool left_ok = (p == src) || (!isalnum((unsigned char)p[-1]) && p[-1] != '_');
+    bool right_ok = (!isalnum((unsigned char)p[len]) && p[len] != '_');
+    if (left_ok && right_ok) {
+      return true;
+    }
+    p += len;
+  }
+  return false;
+}
+
+static const char kUserLine[] = "#line 1 1\n";
+
+static char* effect_source(
+    const char* source, const char* corner_define, const char* corner_shape,
+    const char* section, const char* extra, const char* suffix
+) {
+  size_t size = sizeof(kHeader) + sizeof(kPreambleHelpers) + sizeof(kUserLine)
+      + strlen(source) + strlen(corner_define) + strlen(corner_shape) + strlen(section)
+      + strlen(extra) + strlen(suffix);
+  char* fragment = malloc(size);
+  if (fragment != NULL) {
+    snprintf(
+        fragment, size, "%s%s%s%s%s%s%s%s%s",
+        kHeader, kPreambleHelpers, corner_define, corner_shape, section, extra, kUserLine, source, suffix
+    );
+  }
+  return fragment;
+}
+
+static char* insert_ubo(const char* source, const char* glsl, size_t glsl_len) {
+  const char* body = strchr(source, '\n') + 1;
+  size_t header_size = (size_t)(body - source);
+  size_t size = strlen(source) + glsl_len + sizeof("};\n");
+  char* fragment = malloc(size);
+  if (fragment != NULL) {
+    memcpy(fragment, source, header_size);
+    memcpy(fragment + header_size, glsl, glsl_len);
+    strcpy(fragment + header_size + glsl_len, "};\n");
+    strcpy(fragment + header_size + glsl_len + sizeof("};\n") - 1, body);
+  }
+  return fragment;
+}
+
+static shaderc_compilation_result_t compile_effect_source(
+    const char* source, const char* label, bool preprocess
+) {
+  shaderc_compiler_t compiler = shaderc_compiler_initialize();
+  shaderc_compile_options_t options = shaderc_compile_options_initialize();
+  shaderc_compilation_result_t result = NULL;
+  if (compiler != NULL && options != NULL) {
+    if (preprocess) {
+      shaderc_compile_options_set_target_env(options, shaderc_target_env_vulkan, shaderc_env_version_vulkan_1_3);
+      result = shaderc_compile_into_preprocessed_text(
+          compiler, source, strlen(source), shaderc_glsl_fragment_shader, label, "main", options
+      );
+    } else {
+      // The OpenGL target accepts ES-style standalone uniforms. This module is used only for reflection.
+      shaderc_compile_options_set_target_env(options, shaderc_target_env_opengl, shaderc_env_version_opengl_4_5);
+      shaderc_compile_options_set_auto_map_locations(options, true);
+      result = shaderc_compile_into_spv(
+          compiler, source, strlen(source), shaderc_glsl_fragment_shader, label, "main", options
+      );
+    }
+  }
+  shaderc_compile_options_release(options);
+  shaderc_compiler_release(compiler);
+  if (result != NULL && shaderc_result_get_compilation_status(result) != shaderc_compilation_status_success) {
+    wlr_log(WLR_ERROR, "Effect shader '%s': %s", label, shaderc_result_get_error_message(result));
+    shaderc_result_release(result);
+    return NULL;
+  }
+  return result;
+}
+
+static const uint32_t* spirv_definition(
+    const uint32_t* code, size_t words, SpvOp opcode, uint32_t id, size_t id_word
+) {
+  for (size_t i = 5; i < words;) {
+    const uint32_t* inst = &code[i];
+    size_t count = inst[0] >> SpvWordCountShift;
+    if (count == 0 || count > words - i) {
+      break;
+    }
+    if (count >= 4 && (inst[0] & SpvOpCodeMask) == opcode && inst[id_word] == id) {
+      return inst;
+    }
+    i += count;
+  }
+  return NULL;
+}
+
+static uint32_t reflected_array_count(shaderc_compilation_result_t result, const char* name) {
+  const uint32_t* code = (const uint32_t*)shaderc_result_get_bytes(result);
+  size_t words = shaderc_result_get_length(result) / sizeof(*code);
+  size_t name_len = strlen(name) + 1;
+  for (size_t i = 5; i < words;) {
+    const uint32_t* inst = &code[i];
+    size_t count = inst[0] >> SpvWordCountShift;
+    if (count == 0 || count > words - i) {
+      break;
+    }
+    if ((inst[0] & SpvOpCodeMask) == SpvOpName && count >= 3
+        && name_len <= (count - 2) * sizeof(*inst) && memcmp(&inst[2], name, name_len) == 0) {
+      const uint32_t* variable = spirv_definition(code, words, SpvOpVariable, inst[1], 2);
+      if (variable != NULL && variable[3] == SpvStorageClassUniformConstant) {
+        const uint32_t* pointer = spirv_definition(code, words, SpvOpTypePointer, variable[1], 1);
+        const uint32_t* array = pointer != NULL ? spirv_definition(code, words, SpvOpTypeArray, pointer[3], 1) : NULL;
+        const uint32_t* length = array != NULL ? spirv_definition(code, words, SpvOpConstant, array[3], 2) : NULL;
+        return length != NULL ? length[3] : 0;
+      }
+    }
+    i += count;
+  }
+  return 0;
+}
+
+static char* glsl_space(char* p) {
+  while (isspace((unsigned char)*p)) {
+    p++;
+  }
+  return p;
+}
+
+static char* glsl_identifier_end(char* p) {
+  if (isalpha((unsigned char)*p) || *p == '_') {
+    do {
+      p++;
+    } while (isalnum((unsigned char)*p) || *p == '_');
+  }
+  return p;
+}
+
+static bool glsl_token_is(const char* start, const char* end, const char* token) {
+  return (size_t)(end - start) == strlen(token) && memcmp(start, token, (size_t)(end - start)) == 0;
+}
+
+static char* glsl_array_end(char* p) {
+  unsigned depth = 0;
+  for (; *p != '\0'; p++) {
+    if (*p == '[') {
+      depth++;
+    } else if (*p == ']' && --depth == 0) {
+      return p;
+    }
+  }
+  return NULL;
+}
+
+static bool lower_uniforms(const char* original, char* user, struct ubo_builder* b) {
+  shaderc_compilation_result_t reflection = NULL;
+  const char* label = b->shader->label;
+  size_t builtin_glsl_len = b->glsl_len;
+  unsigned depth = 0;
+  for (char* p = user; *p != '\0';) {
+    if (*p == '#') {
+      p += strcspn(p, "\n");
+      continue;
+    }
+    if (*p == '{') {
+      depth++;
+    } else if (*p == '}' && depth > 0) {
+      depth--;
+    }
+    char* end = glsl_identifier_end(p);
+    if (depth != 0 || !glsl_token_is(p, end, "uniform")) {
+      p = end != p ? end : p + 1;
+      continue;
+    }
+    char* start = p;
+    p = glsl_space(end);
+    end = glsl_identifier_end(p);
+    if (glsl_token_is(p, end, "highp") || glsl_token_is(p, end, "mediump") || glsl_token_is(p, end, "lowp")) {
+      p = glsl_space(end);
+      end = glsl_identifier_end(p);
+    }
+    char saved = *end;
+    *end = '\0';
+    enum fx_uniform_type type;
+    bool supported = parse_uniform_type(p, &type);
+    *end = saved;
+    if (!supported) {
+      p = end;
+      continue;
+    }
+
+    p = glsl_space(end);
+    for (;;) {
+      char* name = p;
+      char* name_end = glsl_identifier_end(name);
+      p = glsl_space(name_end);
+      bool array = *p == '[';
+      uint32_t count = 1;
+      if (array) {
+        char* close = glsl_array_end(p);
+        if (close == NULL) {
+          goto invalid;
+        }
+        char* number = glsl_space(p + 1);
+        char* number_end = NULL;
+        unsigned long value = strtoul(number, &number_end, 0);
+        count = 0;
+        if (isdigit((unsigned char)*number) && glsl_space(number_end) == close && value <= UINT32_MAX) {
+          count = (uint32_t)value;
+        }
+        if (count == 0) {
+          if (reflection == NULL) {
+            char* probe = insert_ubo(original, b->glsl, builtin_glsl_len);
+            if (probe == NULL) {
+              goto invalid;
+            }
+            reflection = compile_effect_source(probe, label, false);
+            free(probe);
+            if (reflection == NULL) {
+              goto invalid;
+            }
+          }
+          saved = *name_end;
+          *name_end = '\0';
+          count = reflected_array_count(reflection, name);
+          *name_end = saved;
+          if (count == 0) {
+            goto invalid;
+          }
+        }
+        p = glsl_space(close + 1);
+      }
+      if (name_end == name || (*p != ',' && *p != ';')) {
+        goto invalid;
+      }
+      char delimiter = *p++;
+      saved = *name_end;
+      *name_end = '\0';
+      if (fx_effect_shader_uniform(b->shader, name) == NULL) {
+        ubo_add_field(b, name, type, count, array, true);
+      }
+      *name_end = saved;
+      if (delimiter == ';') {
+        break;
+      }
+      p = glsl_space(p);
+    }
+    for (char* token = start; token < p; token++) {
+      if (*token != '\n') {
+        *token = ' ';
+      }
+    }
+  }
+  shaderc_result_release(reflection);
+  return true;
+
+invalid:
+  shaderc_result_release(reflection);
+  wlr_log(WLR_ERROR, "Effect shader '%s' contains an invalid uniform declaration", label);
+  return false;
+}
+
 struct fx_effect_shader* fx_effect_shader_create(
     struct wlr_renderer* renderer, enum fx_effect_kind kind, const char* source, const char* label
 ) {
@@ -538,77 +899,136 @@ struct fx_effect_shader* fx_effect_shader_create(
   const char* extra = NULL;
   const char* suffix = NULL;
   kind_sections(kind, &section, &extra, &suffix);
-  // The border and mask sections call umbriel_rounded_rect_distance.
   const bool corners = section == kBorderSection || section == kMaskSection;
   const char* corner_define = corners ? FX_CORNER_SHAPE_GLSL_DEFINE : "";
   const char* corner_shape = corners ? corner_shape_glsl_src : "";
   struct fx_renderer* fx = fx_get_renderer(renderer);
-  struct wlr_egl_context previous;
-  if (!wlr_egl_make_current(fx->egl, &previous)) {
-    return NULL;
-  }
+
   struct fx_effect_shader* shader = calloc(1, sizeof(*shader));
-  static const char line[] = "#line 1\n";
-  const size_t length = sizeof(kPreamble)
-      + strlen(corner_define)
-      + strlen(corner_shape)
-      + strlen(section)
-      + strlen(extra)
-      + sizeof(line)
-      + strlen(source)
-      + strlen(suffix)
-      + 1;
-  char* fragment = malloc(length);
-  if (shader == NULL || fragment == NULL) {
-    free(shader);
-    free(fragment);
-    wlr_egl_restore_context(&previous);
-    return NULL;
-  }
-  snprintf(
-      fragment, length, "%s%s%s%s%s%s%s%s", kPreamble, corner_define, corner_shape, section, extra, line, source, suffix
-  );
-  wlr_log(WLR_INFO, "Compiling %s shader: %s", kind_name(kind), label);
-  shader->program = link_program(fragment);
-  free(fragment);
-  if (shader->program == 0) {
-    wlr_log(WLR_ERROR, "Animation effect '%s' [%s] rejected; using built-in animation", label, kind_name(kind));
-    free(shader);
-    wlr_egl_restore_context(&previous);
+  if (shader == NULL) {
     return NULL;
   }
   shader->renderer = fx;
   snprintf(shader->label, sizeof(shader->label), "%s", label != NULL ? label : "");
   shader->kind = kind;
   shader->references = 1;
+
+  char* stripped = strip_glsl_comments(source);
+  if (stripped == NULL) {
+    free(shader);
+    return NULL;
+  }
+
+  char* source_text = effect_source(stripped, corner_define, corner_shape, section, extra, suffix);
+  bool needs_preprocess = strchr(stripped, '#') != NULL;
+  free(stripped);
+  if (source_text == NULL) {
+    free(shader);
+    return NULL;
+  }
+
+  if (needs_preprocess) {
+    shaderc_compilation_result_t result = compile_effect_source(source_text, shader->label, true);
+    free(source_text);
+    if (result == NULL) {
+      free(shader);
+      return NULL;
+    }
+    source_text = strdup(shaderc_result_get_bytes(result));
+    shaderc_result_release(result);
+  }
+  char* user = source_text != NULL ? strstr(source_text, kUserLine) : NULL;
+  if (user == NULL) {
+    free(source_text);
+    free(shader);
+    return NULL;
+  }
+  user += sizeof(kUserLine) - 1;
+
+  struct ubo_builder b = {.shader = shader};
+  ubo_append_glsl(&b, "layout(set = 0, binding = 1, std140) uniform EffectUBO {\n");
+  ubo_add_field(&b, "umbriel_corner_shape", FX_UNIFORM_INT, 1, false, true);
+  ubo_add_mat3(&b, "umbriel_sample_matrix");
+  ubo_add_mat3(&b, "umbriel_previous_sample_matrix");
+  ubo_add_mat3(&b, "umbriel_raw_sample_matrix");
+  ubo_add_mat3(&b, "umbriel_blurred_sample_matrix");
+  ubo_add_field(&b, "umbriel_size", FX_UNIFORM_VEC2, 1, false, true);
+  ubo_add_field(&b, "umbriel_expand", FX_UNIFORM_VEC2, 1, false, true);
+  ubo_add_field(&b, "umbriel_scale", FX_UNIFORM_FLOAT, 1, false, true);
+  ubo_add_field(&b, "umbriel_time", FX_UNIFORM_FLOAT, 1, false, source_mentions(user, "umbriel_time"));
+  ubo_add_field(&b, "umbriel_audio_ready", FX_UNIFORM_FLOAT, 1, false, source_mentions(user, "umbriel_audio_ready") || source_mentions(user, "umbriel_audio_available"));
+  ubo_add_field(&b, "umbriel_palette_count", FX_UNIFORM_INT, 1, false, true);
+  ubo_add_field(&b, "umbriel_palette", FX_UNIFORM_VEC4, 4, true, true);
+  ubo_add_field(&b, "umbriel_progress", FX_UNIFORM_FLOAT, 1, false, true);
+  ubo_add_field(&b, "umbriel_linear_progress", FX_UNIFORM_FLOAT, 1, false, true);
+  ubo_add_field(&b, "umbriel_direction", FX_UNIFORM_FLOAT, 1, false, true);
+  ubo_add_field(&b, "umbriel_apply_mask", FX_UNIFORM_BOOL, 1, false, true);
+  ubo_add_field(&b, "umbriel_random_seed", FX_UNIFORM_VEC4, 1, false, true);
+  ubo_add_field(&b, "umbriel_border_hole", FX_UNIFORM_VEC4, 1, false, true);
+  ubo_add_field(&b, "umbriel_border_radius", FX_UNIFORM_VEC4, 1, false, true);
+  ubo_add_field(&b, "umbriel_corner_radius", FX_UNIFORM_VEC4, 1, false, true);
+  ubo_add_field(&b, "umbriel_backdrop_bounds", FX_UNIFORM_VEC4, 1, false, true);
+  ubo_add_field(&b, "umbriel_blurred_bounds", FX_UNIFORM_VEC4, 1, false, true);
+  ubo_add_field(&b, "umbriel_pointer", FX_UNIFORM_VEC2, 1, false, true);
+  ubo_add_field(&b, "umbriel_pointer_count", FX_UNIFORM_INT, 1, false, true);
+  ubo_add_field(&b, "umbriel_pointer_history", FX_UNIFORM_VEC4, 8, true, source_mentions(user, "umbriel_pointer_history"));
+  ubo_add_field(&b, "umbriel_pointer_path", FX_UNIFORM_VEC4, 64, true, source_mentions(user, "umbriel_pointer_path"));
+
+  bool uses_history = source_mentions(user, "umbriel_previous_texture")
+      || source_mentions(user, "umbriel_sample_previous");
+  bool uses_blur = source_mentions(user, "umbriel_blurred_texture")
+      || source_mentions(user, "umbriel_sample_blurred");
+  bool uses_audio = source_mentions(user, "umbriel_audio_bands") || source_mentions(user, "umbriel_audio_spectrum");
+
+  char* lowered = strdup(source_text);
+  bool lowered_ok = lowered != NULL && lower_uniforms(source_text, lowered + (user - source_text), &b);
+  free(source_text);
+  if (!lowered_ok) {
+    free(lowered);
+    free(shader);
+    return NULL;
+  }
+  shader->ubo_size = align_up(b.offset, 16);
+  if (b.overflow || shader->ubo_size > sizeof(shader->ubo_data)) {
+    wlr_log(
+        WLR_ERROR, "Effect shader '%s' UBO size (%zu) exceeds maximum (%zu); rejecting",
+        shader->label, shader->ubo_size, sizeof(shader->ubo_data)
+    );
+    free(lowered);
+    free(shader);
+    return NULL;
+  }
+  char* fragment = insert_ubo(lowered, b.glsl, b.glsl_len);
+  free(lowered);
+  if (fragment == NULL) {
+    free(shader);
+    return NULL;
+  }
+
+  wlr_log(WLR_INFO, "Compiling %s shader: %s", kind_name(kind), label);
+  shader->frag_module = fx_vk_compile_glsl_to_module(fx->vk, fragment, false, label);
+  free(fragment);
+  if (shader->frag_module == VK_NULL_HANDLE) {
+    wlr_log(WLR_ERROR, "Animation effect '%s' [%s] rejected; using built-in animation", label, kind_name(kind));
+    free(shader);
+    return NULL;
+  }
+
   shader->destroy.notify = effect_renderer_destroy;
   wl_signal_add(&renderer->events.destroy, &shader->destroy);
-  shader->proj = glGetUniformLocation(shader->program, "proj");
-  shader->tex_proj = glGetUniformLocation(shader->program, "tex_proj");
-  shader->position = glGetAttribLocation(shader->program, "pos");
-  shader->tex = glGetUniformLocation(shader->program, "umbriel_texture");
-  shader->sample_matrix = glGetUniformLocation(shader->program, "umbriel_sample_matrix");
-  shader->blurred_tex = glGetUniformLocation(shader->program, "umbriel_blurred_texture");
-  shader->raw_tex = glGetUniformLocation(shader->program, "umbriel_raw_texture");
-  shader->raw_sample_matrix = glGetUniformLocation(shader->program, "umbriel_raw_sample_matrix");
-  shader->apply_mask = glGetUniformLocation(shader->program, "umbriel_apply_mask");
-  shader->blurred_sample_matrix = glGetUniformLocation(shader->program, "umbriel_blurred_sample_matrix");
-  shader->backdrop_bounds = glGetUniformLocation(shader->program, "umbriel_backdrop_bounds");
-  shader->blurred_bounds = glGetUniformLocation(shader->program, "umbriel_blurred_bounds");
-  shader->audio_tex = glGetUniformLocation(shader->program, "umbriel_audio_bands");
-  shader->incoming_tex = glGetUniformLocation(shader->program, "umbriel_incoming_texture");
-  shader->previous_tex = glGetUniformLocation(shader->program, "umbriel_previous_texture");
-  shader->uses_history = shader->previous_tex >= 0;
-  shader->uses_blur = shader->blurred_tex >= 0;
-  shader->previous_sample_matrix = glGetUniformLocation(shader->program, "umbriel_previous_sample_matrix");
-  shader->progress = glGetUniformLocation(shader->program, "umbriel_progress");
-  shader->linear_progress = glGetUniformLocation(shader->program, "umbriel_linear_progress");
-  shader->direction = glGetUniformLocation(shader->program, "umbriel_direction");
-  shader->random_seed = glGetUniformLocation(shader->program, "umbriel_random_seed");
-  shader->size = glGetUniformLocation(shader->program, "umbriel_size");
-  shader->scale = glGetUniformLocation(shader->program, "umbriel_scale");
-  shader->expand = glGetUniformLocation(shader->program, "umbriel_expand");
-  cache_uniforms(shader, label);
-  wlr_egl_restore_context(&previous);
+
+  shader->uses_history = uses_history;
+  shader->uses_blur = uses_blur;
+
+  if (uses_audio) {
+    if (shader->uniform_count < FX_EFFECT_UNIFORM_CACHE && fx_effect_shader_uniform(shader, "umbriel_audio_bands") == NULL) {
+      struct fx_effect_uniform* u = &shader->uniforms[shader->uniform_count++];
+      memset(u, 0, sizeof(*u));
+      strcpy(u->name, "umbriel_audio_bands");
+      u->type = FX_UNIFORM_INT;
+      u->count = 1;
+    }
+  }
+
   return shader;
 }

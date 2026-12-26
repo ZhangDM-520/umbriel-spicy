@@ -2,58 +2,105 @@
 #include "render/tracy.h"
 
 #include "render/fx_renderer/fx_renderer.h"
+#include "render/vk/vk_device.h"
 
-#include <GLES2/gl2.h>
 #include <assert.h>
 #include <stdatomic.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <tracy/TracyC.h>
-#include <wayland-util.h>
+#include <vulkan/vulkan.h>
 #include <wlr/util/log.h>
 
-// Docs used in the implementation:
-// - https://github.com/wolfpld/tracy/releases/latest/download/tracy.pdf
-// - https://registry.khronos.org/OpenGL/extensions/EXT/EXT_disjoint_timer_query.txt
-// - https://github.com/wolfpld/tracy/blob/7388a476587c93f4e8e3e50d64c1400fc8c5e47e/public/tracy/TracyOpenGL.hpp
-
+// Must fit in uint16_t queryId used by Tracy's GPU zone API.
 #define QUERY_QUEUE_LEN (64 * 1024)
-
-// Colors:
-//	From https://github.com/wolfpld/tracy/blob/7388a476587c93f4e8e3e50d64c1400fc8c5e47e/public/common/TracyColor.hpp
+#define TRACY_GPU_CONTEXT_TYPE_VULKAN 2
 #define RED4 0x8b0000
 
 static atomic_int id_counter = 0;
 
 struct tracy_data {
   struct fx_renderer* renderer;
-
+  VkQueryPool query_pool;
+  uint64_t timestamp_mask;
   uint8_t context_id;
 
   struct {
-    uint32_t queries[QUERY_QUEUE_LEN];
     uint32_t head;
     uint32_t tail;
+    struct {
+      VkCommandBuffer cmd;
+      bool discarded;
+    } queries[QUERY_QUEUE_LEN];
   } queue;
 };
 
-/*
- * GPU Zone
- */
+static bool reset_queries(struct fx_vk_device* vk, VkQueryPool pool, uint32_t first, uint32_t count) {
+  if (count == 0) {
+    return true;
+  }
+  if (vk->has_host_query_reset) {
+    vkResetQueryPool(vk->dev, pool, first, count);
+    return true;
+  }
+  VkCommandBuffer cmd = fx_vk_begin_oneshot(vk);
+  if (cmd == VK_NULL_HANDLE) {
+    return false;
+  }
+  vkCmdResetQueryPool(cmd, pool, first, count);
+  return fx_vk_end_oneshot(vk, cmd);
+}
 
-static inline unsigned int get_next_query_index(struct tracy_data* tracy_data) {
-  const unsigned int id = tracy_data->queue.head;
-  tracy_data->queue.head = (tracy_data->queue.head + 1) % QUERY_QUEUE_LEN;
-  assert(tracy_data->queue.head != tracy_data->queue.tail);
-  return id;
+static void reset_pending_queries(struct tracy_data* tracy_data) {
+  struct fx_vk_device* vk = tracy_data->renderer->vk;
+  if (vk != NULL && vk->active_cmd != VK_NULL_HANDLE) {
+    return;
+  }
+  uint32_t head = tracy_data->queue.head;
+  uint32_t tail = tracy_data->queue.tail;
+  if (vk != NULL && vk->dev != VK_NULL_HANDLE) {
+    if (head > tail) {
+      reset_queries(vk, tracy_data->query_pool, tail, head - tail);
+    } else if (head < tail) {
+      reset_queries(vk, tracy_data->query_pool, tail, QUERY_QUEUE_LEN - tail);
+      reset_queries(vk, tracy_data->query_pool, 0, head);
+    }
+  }
+  tracy_data->queue.head = 0;
+  tracy_data->queue.tail = 0;
+}
+
+void tracy_gpu_context_finish_batch(struct tracy_data* tracy_data, VkCommandBuffer cmd, bool submitted) {
+  if (tracy_data == NULL) {
+    return;
+  }
+  for (uint32_t q = tracy_data->queue.tail; q != tracy_data->queue.head; q = (q + 1) % QUERY_QUEUE_LEN) {
+    if (tracy_data->queue.queries[q].cmd == cmd) {
+      tracy_data->queue.queries[q].cmd = VK_NULL_HANDLE;
+      tracy_data->queue.queries[q].discarded = !submitted;
+    }
+  }
+}
+
+static bool get_next_query_index(struct tracy_data* tracy_data, VkCommandBuffer cmd, uint32_t* out_id) {
+  const uint32_t next_head = (tracy_data->queue.head + 1) % QUERY_QUEUE_LEN;
+  if (next_head == tracy_data->queue.tail) {
+    return false;
+  }
+  *out_id = tracy_data->queue.head;
+  tracy_data->queue.queries[*out_id].cmd = cmd;
+  tracy_data->queue.queries[*out_id].discarded = false;
+  tracy_data->queue.head = next_head;
+  return true;
 }
 
 void tracy_gpu_zone_begin(
     struct tracy_data* tracy_data, struct tracy_gpu_zone_context* out_ctx, const int line, const char* source,
     const char* func, const char* name
 ) {
-  if (out_ctx == NULL || tracy_data == NULL) {
+  if (out_ctx == NULL || tracy_data == NULL || tracy_data->query_pool == VK_NULL_HANDLE) {
     return;
   }
 
@@ -68,14 +115,29 @@ void tracy_gpu_zone_begin(
     return;
   }
 
-  // Create the query object
-  const unsigned int query = get_next_query_index(tracy_data);
-  tracy_data->renderer->procs.glQueryCounterEXT(tracy_data->queue.queries[query], GL_TIMESTAMP_EXT);
+  struct fx_vk_device* vk = tracy_data->renderer->vk;
+  if (vk == NULL || vk->active_cmd == VK_NULL_HANDLE) {
+    out_ctx->is_active = false;
+    return;
+  }
 
-  // Label the zone
+  uint32_t head = tracy_data->queue.head;
+  uint32_t tail = tracy_data->queue.tail;
+  if (((head + 1) % QUERY_QUEUE_LEN) == tail || ((head + 2) % QUERY_QUEUE_LEN) == tail) {
+    out_ctx->is_active = false;
+    return;
+  }
+
+  uint32_t query = 0;
+  if (!get_next_query_index(tracy_data, vk->active_cmd, &query)) {
+    out_ctx->is_active = false;
+    return;
+  }
+
+  vkCmdWriteTimestamp2(vk->active_cmd, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, tracy_data->query_pool, query);
+
   uint64_t srcloc = ___tracy_alloc_srcloc_name(line, source, strlen(source), func, strlen(func), name, strlen(name), 0);
 
-  // Begin the Tracy GPU zone
   const struct ___tracy_gpu_zone_begin_data data = {
       .context = tracy_data->context_id,
       .queryId = (uint16_t)query,
@@ -88,13 +150,20 @@ void tracy_gpu_zone_end(struct tracy_gpu_zone_context* ctx) {
   if (ctx == NULL || ctx->tracy_data == NULL || !ctx->is_active) {
     return;
   }
+  ctx->is_active = false;
   struct tracy_data* tracy_data = ctx->tracy_data;
+  struct fx_vk_device* vk = tracy_data->renderer->vk;
+  if (vk == NULL || vk->active_cmd == VK_NULL_HANDLE || tracy_data->query_pool == VK_NULL_HANDLE) {
+    return;
+  }
 
-  // Create the query object
-  const unsigned int query = get_next_query_index(tracy_data);
-  tracy_data->renderer->procs.glQueryCounterEXT(tracy_data->queue.queries[query], GL_TIMESTAMP_EXT);
+  uint32_t query = 0;
+  if (!get_next_query_index(tracy_data, vk->active_cmd, &query)) {
+    return;
+  }
 
-  // End the Tracy GPU zone
+  vkCmdWriteTimestamp2(vk->active_cmd, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, tracy_data->query_pool, query);
+
   const struct ___tracy_gpu_zone_end_data data = {
       .context = tracy_data->context_id,
       .queryId = (uint16_t)query,
@@ -103,8 +172,12 @@ void tracy_gpu_zone_end(struct tracy_gpu_zone_context* ctx) {
 }
 
 void tracy_gpu_context_collect(struct tracy_data* tracy_data) {
-  if (tracy_data == NULL) {
-    TracyCMessageL("tracy_data == NULL");
+  if (tracy_data == NULL || tracy_data->query_pool == VK_NULL_HANDLE) {
+    return;
+  }
+
+  struct fx_vk_device* vk = tracy_data->renderer->vk;
+  if (vk == NULL || vk->dev == VK_NULL_HANDLE) {
     return;
   }
 
@@ -116,34 +189,49 @@ void tracy_gpu_context_collect(struct tracy_data* tracy_data) {
 
 #ifdef TRACY_ON_DEMAND
   if (!TracyCIsConnected) {
-    tracy_data->queue.head = 0;
-    tracy_data->queue.tail = 0;
+    reset_pending_queries(tracy_data);
     goto done;
   }
 #endif
 
+  uint32_t reset_start = tracy_data->queue.tail;
+  uint32_t reset_count = 0;
+
   while (tracy_data->queue.tail != tracy_data->queue.head) {
-    GLuint available = GL_FALSE;
-    tracy_data->renderer->procs.glGetQueryObjectuivEXT(
-        tracy_data->queue.queries[tracy_data->queue.tail], GL_QUERY_RESULT_AVAILABLE_EXT, &available
-    );
-    if (!available) {
-      goto done;
+    uint32_t q = tracy_data->queue.tail;
+    if (tracy_data->queue.queries[q].cmd != VK_NULL_HANDLE) {
+      break;
     }
 
-    GLuint64 time;
-    tracy_data->renderer->procs.glGetQueryObjectui64vEXT(
-        tracy_data->queue.queries[tracy_data->queue.tail], GL_QUERY_RESULT_EXT, &time
-    );
+    uint64_t timestamp = 0;
+    if (!tracy_data->queue.queries[q].discarded) {
+      VkResult res = vkGetQueryPoolResults(
+          vk->dev, tracy_data->query_pool, q, 1, sizeof(timestamp), &timestamp, sizeof(timestamp), VK_QUERY_RESULT_64_BIT
+      );
+      if (res != VK_SUCCESS) {
+        wlr_log(WLR_ERROR, "vkGetQueryPoolResults failed: %d", res);
+        break;
+      }
+    }
 
     const struct ___tracy_gpu_time_data data = {
         .context = tracy_data->context_id,
-        .gpuTime = time,
-        .queryId = (uint16_t)tracy_data->queue.tail,
+        .gpuTime = (int64_t)(timestamp & tracy_data->timestamp_mask),
+        .queryId = (uint16_t)q,
     };
     ___tracy_emit_gpu_time(data);
 
     tracy_data->queue.tail = (tracy_data->queue.tail + 1) % QUERY_QUEUE_LEN;
+    reset_count++;
+    if (tracy_data->queue.tail == 0) {
+      reset_queries(vk, tracy_data->query_pool, reset_start, reset_count);
+      reset_start = 0;
+      reset_count = 0;
+    }
+  }
+
+  if (reset_count > 0) {
+    reset_queries(vk, tracy_data->query_pool, reset_start, reset_count);
   }
 
 done:
@@ -151,17 +239,29 @@ done:
 }
 
 void tracy_gpu_context_destroy(struct tracy_data* tracy_data) {
-  id_counter--;
   if (tracy_data == NULL) {
     return;
   }
 
-  tracy_data->renderer->procs.glDeleteQueriesEXT(QUERY_QUEUE_LEN, tracy_data->queue.queries);
+  struct fx_vk_device* vk = tracy_data->renderer->vk;
+  if (vk != NULL && vk->dev != VK_NULL_HANDLE && tracy_data->query_pool != VK_NULL_HANDLE) {
+    vkDeviceWaitIdle(vk->dev);
+    vkDestroyQueryPool(vk->dev, tracy_data->query_pool, NULL);
+  }
   free(tracy_data);
 }
 
 struct tracy_data* tracy_gpu_context_new(struct fx_renderer* renderer) {
   assert(renderer);
+  struct fx_vk_device* vk = renderer->vk;
+  if (vk == NULL || vk->dev == VK_NULL_HANDLE) {
+    return NULL;
+  }
+
+  if (vk->timestamp_valid_bits == 0 || vk->timestamp_period <= 0.0F) {
+    wlr_log(WLR_INFO, "Disabling Tracy Vulkan GPU zones: device timestamps unsupported");
+    return NULL;
+  }
 
   struct tracy_data* tracy_data = calloc(1, sizeof(*tracy_data));
   if (tracy_data == NULL) {
@@ -170,40 +270,64 @@ struct tracy_data* tracy_gpu_context_new(struct fx_renderer* renderer) {
   }
 
   tracy_data->renderer = renderer;
+  tracy_data->timestamp_mask = vk->timestamp_valid_bits >= 64 ? UINT64_MAX : ((1ULL << vk->timestamp_valid_bits) - 1ULL);
+
+  VkQueryPoolCreateInfo qp_info = {
+      .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+      .queryType = VK_QUERY_TYPE_TIMESTAMP,
+      .queryCount = QUERY_QUEUE_LEN,
+  };
+  if (vkCreateQueryPool(vk->dev, &qp_info, NULL, &tracy_data->query_pool) != VK_SUCCESS) {
+    wlr_log(WLR_ERROR, "Failed to create Tracy Vulkan timestamp query pool");
+    free(tracy_data);
+    return NULL;
+  }
+
+  if (!reset_queries(vk, tracy_data->query_pool, 0, QUERY_QUEUE_LEN)) {
+    wlr_log(WLR_ERROR, "Failed to reset Tracy Vulkan timestamp query pool");
+    vkDestroyQueryPool(vk->dev, tracy_data->query_pool, NULL);
+    free(tracy_data);
+    return NULL;
+  }
+
+  int64_t initial_gpu_time = 0;
+  VkCommandBuffer cmd = fx_vk_begin_oneshot(vk);
+  if (cmd != VK_NULL_HANDLE) {
+    vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, tracy_data->query_pool, 0);
+    if (fx_vk_end_oneshot(vk, cmd)) {
+      uint64_t ts = 0;
+      if (vkGetQueryPoolResults(
+              vk->dev, tracy_data->query_pool, 0, 1, sizeof(ts), &ts, sizeof(ts),
+              VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT
+          ) == VK_SUCCESS) {
+        initial_gpu_time = (int64_t)(ts & tracy_data->timestamp_mask);
+      }
+    }
+    reset_queries(vk, tracy_data->query_pool, 0, 1);
+  }
+
   tracy_data->context_id = ++id_counter;
   tracy_data->queue.head = 0;
   tracy_data->queue.tail = 0;
 
-  // Create the query objects
-  renderer->procs.glGenQueriesEXT(QUERY_QUEUE_LEN, tracy_data->queue.queries);
-
-  // Get the current GL time
-  GLint64 gl_gpu_time;
-  renderer->procs.glGetInteger64vEXT(GL_TIMESTAMP_EXT, &gl_gpu_time);
-
-  // Create the query objects
-  GLint bits;
-  renderer->procs.glGetQueryivEXT(GL_TIMESTAMP_EXT, GL_QUERY_COUNTER_BITS_EXT, &bits);
-
   const struct ___tracy_gpu_new_context_data data = {
       .context = tracy_data->context_id,
-      .gpuTime = gl_gpu_time,
-      .period = 1.0f,
+      .gpuTime = initial_gpu_time,
+      .period = vk->timestamp_period,
       .flags = 0,
-      .type = 1, // `enum class GpuContextType` in TracyQueue.hpp
+      .type = TRACY_GPU_CONTEXT_TYPE_VULKAN,
   };
   ___tracy_emit_gpu_new_context(data);
 
-  // Set the custom name
-  int len = snprintf(NULL, 0, "FX Renderer (GLESV2): %s", glGetString(GL_RENDERER)) + 1;
-  char ctx_name[len];
-  snprintf(ctx_name, len, "FX Renderer (GLESV2): %s", glGetString(GL_RENDERER));
+  char ctx_name[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE + 32];
+  snprintf(ctx_name, sizeof(ctx_name), "FX Renderer (Vulkan): %s", vk->device_name);
   const struct ___tracy_gpu_context_name_data name_data = {
       .context = tracy_data->context_id,
       .name = ctx_name,
-      .len = strlen(ctx_name),
+      .len = (uint16_t)strlen(ctx_name),
   };
   ___tracy_emit_gpu_context_name(name_data);
+
   return tracy_data;
 }
 #endif /* ifdef TRACY_ENABLE */

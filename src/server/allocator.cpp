@@ -250,7 +250,8 @@ namespace umbriel {
   }
 
   wlr_allocator* createAllocator(wlr_backend* backend, wlr_renderer* renderer) {
-    if (wantsAlignedSoftwareAllocator(wlr_backend_get_drm_fd(backend), wlr_renderer_get_drm_fd(renderer))) {
+    if ((renderer->render_buffer_caps & WLR_BUFFER_CAP_DMABUF)
+        && wantsAlignedSoftwareAllocator(wlr_backend_get_drm_fd(backend), wlr_renderer_get_drm_fd(renderer))) {
       if (wlr_allocator* alloc = createAlignedUdmabufAllocator()) {
         return alloc;
       }

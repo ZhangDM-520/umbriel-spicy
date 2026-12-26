@@ -4041,11 +4041,6 @@ static bool scene_output_build_state(
 
   struct fx_gles_render_pass* fx_pass = fx_get_render_pass(render_pass);
   fx_pass->require_animation_success = options->require_animation_success || options->workspace_from != NULL;
-  if (fx_pass->require_animation_success) {
-    // Discard errors predating this composition; only this frame may reject it.
-    while (glGetError() != GL_NO_ERROR) {
-    }
-  }
   fx_pass->skip_optimized_no_blur = !blur_usage.has_partial_optimized;
   fx_pass->defer_scratch_retirement = defer_scratch_retirement;
   fx_pass->output_buffer->capture_sdr = options->capture_sdr && fx_pass->has_color_transform;

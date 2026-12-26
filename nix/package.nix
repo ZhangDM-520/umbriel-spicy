@@ -16,7 +16,11 @@
   cairo,
   libpng,
   pango,
-  libGL,
+  vulkan-loader,
+  vulkan-headers,
+  spirv-headers,
+  shaderc,
+  glslang,
   libdrm,
   libdisplay-info,
   libgbm,
@@ -45,6 +49,7 @@ stdenv.mkDerivation {
     ninja
     pkg-config
     wayland-scanner
+    glslang
   ];
 
   buildInputs = [
@@ -58,7 +63,10 @@ stdenv.mkDerivation {
     systemd
     pixman
     tomlplusplus
-    libGL
+    vulkan-loader
+    vulkan-headers
+    spirv-headers
+    shaderc
     nlohmann_json
     libdrm
     libdisplay-info
