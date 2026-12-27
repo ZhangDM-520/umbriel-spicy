@@ -114,7 +114,9 @@ namespace umbriel {
     }
 
     template <typename T>
-    registry::Field<T> optionalActionField(std::string_view name, std::optional<Keybind> T::* member) {
+    registry::Field<T> optionalActionField(
+        std::string_view name, std::optional<Keybind> T::* member, std::string_view defaultAction = {}
+    ) {
       auto reader =
           [member](const toml::node& node, const std::string& path, T& target, registry::ReadContext& context) {
             if (const auto value = node.value<std::string>(); value && value->empty()) {
@@ -125,7 +127,10 @@ namespace umbriel {
               target.*member = std::move(*bind);
             }
           };
-      auto defaultJson = [member](const T& defaults) -> nlohmann::ordered_json {
+      auto defaultJson = [member, defaultValue = std::string(defaultAction)](const T& defaults) -> nlohmann::ordered_json {
+        if (!defaultValue.empty()) {
+          return defaultValue;
+        }
         const auto& bind = defaults.*member;
         if (!bind) {
           return nullptr;
@@ -248,6 +253,26 @@ namespace umbriel {
               }
           ),
       };
+      static const registry::Fields<A::DragPill::Edges> dragPillEdges{
+          boolean("top", &A::DragPill::Edges::top),
+          boolean("bottom", &A::DragPill::Edges::bottom),
+          boolean("left", &A::DragPill::Edges::left),
+          boolean("right", &A::DragPill::Edges::right),
+      };
+      static const registry::Fields<A::DragPill> dragPill{
+          boolean("enabled", &A::DragPill::enabled),
+          integer("gap", 0, 128, &A::DragPill::gap),
+          integer("length", 12, 240, &A::DragPill::length),
+          integer("thickness", 2, 32, &A::DragPill::thickness),
+          real("opacity", 0.0, 1.0, &A::DragPill::opacity),
+          real("sensitivity", 0.25, 5.0, &A::DragPill::sensitivity),
+          registry::table("edges", &A::DragPill::edges, dragPillEdges),
+          optionalActionField("double_click", &A::DragPill::doubleClick, "window-toggle-maximize"),
+          optionalActionField("middle_click", &A::DragPill::middleClick),
+          optionalActionField("right_click", &A::DragPill::rightClick),
+          optionalActionField("scroll_up", &A::DragPill::scrollUp),
+          optionalActionField("scroll_down", &A::DragPill::scrollDown),
+      };
       static const registry::Fields<A> fields{
           integer("border_width", 0, 100, &A::borderWidth),
           integer("outer_border_width", 0, 100, &A::outerBorderWidth),
@@ -263,6 +288,7 @@ namespace umbriel {
           boolean("prefer_no_csd", &A::preferNoCsd),
           boolean("opaque_fullscreen", &A::opaqueFullscreen),
           registry::table("blur", &A::blur, blur),
+          registry::table("drag_pill", &A::dragPill, dragPill),
           registry::table("shadow", &A::shadow, shadow),
           registry::table("tab_bar", &A::tabBar, tabBar),
           registry::table("title_bar", &A::titleBar, titleBar),

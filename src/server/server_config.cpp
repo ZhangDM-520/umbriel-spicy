@@ -64,6 +64,7 @@ namespace umbriel {
     if (effects.effects) {
       reconcileEffectSelections();
     }
+    syncDragPill();
     if (effects.animation || effects.effects) {
       effectRegistry().prepare(m_renderer);
     }
@@ -249,6 +250,9 @@ namespace umbriel {
         m_overview->forceClose();
       }
       applyConfig(result.effects);
+      if (result.change.appearance || result.change.colors || result.effects.any()) {
+        syncDragPill();
+      }
       if (result.change.general) {
         if (m_xwayland != nullptr) {
           m_xwayland->updatePrimaryOutput();

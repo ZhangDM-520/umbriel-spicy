@@ -141,6 +141,7 @@ namespace umbriel {
   class SyncobjBufferlessCommit;
   class SyncobjSupersededRelease;
   class SyncobjUnmapRelease;
+  class DragPill;
   class HintRect;
   class Keyboard;
   class KeyboardLeds;
@@ -304,6 +305,8 @@ namespace umbriel {
     void unregisterAnimatable(Animatable* animatable);
     [[nodiscard]] HintRect& insertHint();
     void hideInsertHint();
+    DragPill* dragPillOrNull() const { return m_dragPill.get(); }
+    void syncDragPill();
     uint64_t uptimeMs() const;
     enum class LockState : uint8_t { Unlocked, Pending, Locked };
     uint64_t lockCycle() const { return m_lockCycle; }
@@ -863,6 +866,8 @@ namespace umbriel {
     std::unique_ptr<Overview> m_overview;
     std::unique_ptr<ScratchpadManager> m_scratchpadManager;
     std::unique_ptr<HintRect> m_insertHint;
+    [[nodiscard]] DragPill& dragPill();
+    std::unique_ptr<DragPill> m_dragPill;
     std::unique_ptr<ConfigWatcher> m_configWatcher;
     std::unique_ptr<Ipc> m_ipc;
 #ifdef UMBRIEL_HARNESS
