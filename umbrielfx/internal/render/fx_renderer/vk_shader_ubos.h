@@ -249,13 +249,19 @@ struct vk_tex_frag_ubo {
   float clip_radius_bottom_right;
   float region_mask_matrix[16];
   int32_t has_region_mask;
-  int32_t _pad0[3];
+  int32_t box_tf;
+  float box_ratio[2];
+  float box_texture_size[2];
+  int32_t _pad0[2];
   float output_matrix[16];
   int32_t output_inverse_eotf;
   int32_t apply_output_xform;
   int32_t _pad1[2];
 };
 _Static_assert(offsetof(struct vk_tex_frag_ubo, sample_bounds) == 64, "vk_tex_frag_ubo sample_bounds offset mismatch");
-_Static_assert(sizeof(struct vk_tex_frag_ubo) == 352, "vk_tex_frag_ubo size mismatch");
+_Static_assert(offsetof(struct vk_tex_frag_ubo, region_mask_matrix) == 192, "vk_tex_frag_ubo region_mask_matrix offset mismatch");
+_Static_assert(offsetof(struct vk_tex_frag_ubo, box_ratio) == 264, "vk_tex_frag_ubo box_ratio offset mismatch");
+_Static_assert(offsetof(struct vk_tex_frag_ubo, output_matrix) == 288, "vk_tex_frag_ubo output_matrix offset mismatch");
+_Static_assert(sizeof(struct vk_tex_frag_ubo) == 368, "vk_tex_frag_ubo size mismatch");
 
 #endif

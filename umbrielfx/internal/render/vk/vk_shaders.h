@@ -28,14 +28,16 @@ enum fx_vk_shader_id {
   FX_VK_SHADER_BLUR2_EFFECTS_COMP_CORNERS,
   FX_VK_SHADER_SHELL_BLUR,
   FX_VK_SHADER_SHELL_FILL,
-  // 8 tex variants: index = (s*4 + eff*2 + clamp)
+  // 16 tex variants: index = ((src-1)*8 + eff*4 + clamp*2 + ds)
   FX_VK_SHADER_TEX_BASE,
-  FX_VK_SHADER_COUNT = FX_VK_SHADER_TEX_BASE + 8,
+  FX_VK_SHADER_COUNT = FX_VK_SHADER_TEX_BASE + 16,
 };
 
-static inline enum fx_vk_shader_id fx_vk_tex_shader_id(int source, bool effects, bool clamp) {
+static inline enum fx_vk_shader_id fx_vk_tex_shader_id(int source, bool effects, bool clamp, bool downsample) {
   int s = (source == 2) ? 1 : 0; // RGBX = 1, RGBA/EXTERNAL = 0
-  return (enum fx_vk_shader_id)(FX_VK_SHADER_TEX_BASE + s * 4 + (effects ? 2 : 0) + (clamp ? 1 : 0));
+  return (enum fx_vk_shader_id)(
+      FX_VK_SHADER_TEX_BASE + s * 8 + (effects ? 4 : 0) + (clamp ? 2 : 0) + (downsample ? 1 : 0)
+  );
 }
 
 struct fx_vk_pipeline_entry {

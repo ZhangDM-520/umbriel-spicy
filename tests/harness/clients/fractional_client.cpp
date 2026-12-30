@@ -18,7 +18,9 @@
 // RESIZE_BEFORE_MAP uses the default dimensions for that first buffer, then follows later configures normally.
 // TRANSIENT_FOREIGN_HANDLE=<handle> parents this toplevel to another client's exported toplevel before its initial
 // commit, the way a portal dialog is parented.
+// CONTENT_TYPE (game or video) sets that wp_content_type_v1 hint before the initial commit.
 
+#include "content-type-v1-client-protocol.h"
 #include "fractional-scale-v1-client-protocol.h"
 #include "parse_ints.h"
 #include "server-decoration-client-protocol.h"
@@ -53,6 +55,8 @@ namespace {
     wp_viewporter* viewporter = nullptr;
     wp_fractional_scale_manager_v1* scaleManager = nullptr;
     zxdg_importer_v2* importer = nullptr;
+    wp_content_type_manager_v1* contentTypeManager = nullptr;
+    wp_content_type_v1* contentType = nullptr;
     wl_surface* surface = nullptr;
     wp_viewport* viewport = nullptr;
     xdg_surface* xdgSurface = nullptr;
@@ -295,6 +299,15 @@ namespace {
       present(state);
     } else if (command.starts_with("title ")) {
       xdg_toplevel_set_title(state.toplevel, std::string(command.substr(6)).c_str());
+    } else if (command.starts_with("content-type ") && state.contentType != nullptr) {
+      const std::string_view type = command.substr(13);
+      const uint32_t value = type == "game" ? WP_CONTENT_TYPE_V1_TYPE_GAME
+          : type == "video"                 ? WP_CONTENT_TYPE_V1_TYPE_VIDEO
+                                            : WP_CONTENT_TYPE_V1_TYPE_NONE;
+      wp_content_type_v1_set_content_type(state.contentType, value);
+      // The compositor sees the new type on commit, and re-sends the scale hint for
+      // the window it exempts.
+      wl_surface_commit(state.surface);
     } else {
       std::println(stderr, "fractional-client: unknown decoration command {}", command);
       state.running = false;
@@ -352,6 +365,13 @@ namespace {
       );
     } else if (strcmp(interface, zxdg_importer_v2_interface.name) == 0) {
       state.importer = static_cast<zxdg_importer_v2*>(wl_registry_bind(registry, name, &zxdg_importer_v2_interface, 1));
+    } else if (
+        strcmp(interface, wp_content_type_manager_v1_interface.name) == 0
+        && (std::getenv("CONTENT_TYPE") != nullptr || std::getenv("CONTENT_TYPE_CONTROL") != nullptr)
+    ) {
+      state.contentTypeManager = static_cast<wp_content_type_manager_v1*>(
+          wl_registry_bind(registry, name, &wp_content_type_manager_v1_interface, 1)
+      );
     }
   }
 
@@ -419,6 +439,20 @@ int main(int argc, char** argv) {
   wp_fractional_scale_v1* fractionalScale =
       wp_fractional_scale_manager_v1_get_fractional_scale(state.scaleManager, state.surface);
   wp_fractional_scale_v1_add_listener(fractionalScale, &kFractionalScaleListener, &state);
+  const char* type = std::getenv("CONTENT_TYPE");
+  const bool contentTypeControl = std::getenv("CONTENT_TYPE_CONTROL") != nullptr;
+  if (type != nullptr || contentTypeControl) {
+    if (state.contentTypeManager == nullptr) {
+      std::println(stderr, "fractional-client: content type manager unavailable");
+      return 1;
+    }
+    state.contentType = wp_content_type_manager_v1_get_surface_content_type(state.contentTypeManager, state.surface);
+    if (type != nullptr) {
+      wp_content_type_v1_set_content_type(
+          state.contentType, strcmp(type, "video") == 0 ? WP_CONTENT_TYPE_V1_TYPE_VIDEO : WP_CONTENT_TYPE_V1_TYPE_GAME
+      );
+    }
+  }
 
   // Legacy clients can select decorations before assigning the xdg role.
   if (const char* mode = std::getenv("LEGACY_DECORATION"); mode != nullptr) {
@@ -463,7 +497,7 @@ int main(int argc, char** argv) {
   }
   wl_surface_commit(state.surface);
 
-  const bool controlled = std::getenv("DECORATION_CONTROL") != nullptr;
+  const bool controlled = std::getenv("DECORATION_CONTROL") != nullptr || contentTypeControl;
   while (state.running) {
     if (!controlled) {
       if (wl_display_dispatch(state.display) < 0) {
