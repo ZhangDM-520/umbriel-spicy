@@ -4736,19 +4736,9 @@ static void temp_viewport_end(struct fx_render_pass* pass, const struct temp_vie
   }
 }
 
-struct vk_blur_comp_push {
-  float sample_bounds[4];
-  float halfpixel[2];
-  float uv_scale[2];
-  float radius;
-  int32_t mode;
-  int32_t dst_width;
-  int32_t dst_height;
-};
-
 static bool vk_dispatch_blur_compute(
     struct fx_render_pass* pass, struct fx_vk_image* src_img, struct fx_vk_image* dst_img,
-    const struct vk_blur_comp_push* push
+    const struct vk_blur_comp_push* push, const pixman_region32_t* clip
 ) {
   struct fx_renderer* renderer = pass->buffer->renderer;
   struct fx_vk_device* vk = renderer->vk;
@@ -4764,6 +4754,26 @@ static bool vk_dispatch_blur_compute(
       || push->dst_width <= 0
       || push->dst_height <= 0) {
     return false;
+  }
+
+  int clip_n = 0;
+  const pixman_box32_t* clip_rects = NULL;
+  if (clip != NULL) {
+    clip_rects = pixman_region32_rectangles(clip, &clip_n);
+    bool has_work = false;
+    for (int i = 0; i < clip_n; i++) {
+      int x1 = clip_rects[i].x1 < 0 ? 0 : clip_rects[i].x1;
+      int y1 = clip_rects[i].y1 < 0 ? 0 : clip_rects[i].y1;
+      int x2 = clip_rects[i].x2 > push->dst_width ? push->dst_width : clip_rects[i].x2;
+      int y2 = clip_rects[i].y2 > push->dst_height ? push->dst_height : clip_rects[i].y2;
+      if (x2 > x1 && y2 > y1) {
+        has_work = true;
+        break;
+      }
+    }
+    if (!has_work) {
+      return true;
+    }
   }
 
   vk_pass_end_rendering(pass);
@@ -4842,11 +4852,39 @@ static bool vk_dispatch_blur_compute(
     vkUpdateDescriptorSets(vk->dev, 2, writes, 0, NULL);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, vk->blur_comp_pipe_layout, 0, 1, &ds, 0, NULL);
   }
-  vkCmdPushConstants(cmd, vk->blur_comp_pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(*push), push);
-
-  uint32_t gx = ((uint32_t)push->dst_width + 15u) / 16u;
-  uint32_t gy = ((uint32_t)push->dst_height + 15u) / 16u;
-  vkCmdDispatch(cmd, gx, gy, 1);
+  struct vk_blur_comp_push rect_push = *push;
+  if (clip != NULL) {
+    for (int i = 0; i < clip_n; i++) {
+      int x1 = clip_rects[i].x1 < 0 ? 0 : clip_rects[i].x1;
+      int y1 = clip_rects[i].y1 < 0 ? 0 : clip_rects[i].y1;
+      int x2 = clip_rects[i].x2 > push->dst_width ? push->dst_width : clip_rects[i].x2;
+      int y2 = clip_rects[i].y2 > push->dst_height ? push->dst_height : clip_rects[i].y2;
+      if (x2 <= x1 || y2 <= y1) {
+        continue;
+      }
+      rect_push.dst_offset_x = x1;
+      rect_push.dst_offset_y = y1;
+      rect_push.dst_max_x = x2;
+      rect_push.dst_max_y = y2;
+      vkCmdPushConstants(
+          cmd, vk->blur_comp_pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(rect_push), &rect_push
+      );
+      uint32_t gx = ((uint32_t)(x2 - x1) + 15u) / 16u;
+      uint32_t gy = ((uint32_t)(y2 - y1) + 15u) / 16u;
+      vkCmdDispatch(cmd, gx, gy, 1);
+    }
+  } else {
+    rect_push.dst_offset_x = 0;
+    rect_push.dst_offset_y = 0;
+    rect_push.dst_max_x = push->dst_width;
+    rect_push.dst_max_y = push->dst_height;
+    vkCmdPushConstants(
+        cmd, vk->blur_comp_pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(rect_push), &rect_push
+    );
+    uint32_t gx = ((uint32_t)push->dst_width + 15u) / 16u;
+    uint32_t gy = ((uint32_t)push->dst_height + 15u) / 16u;
+    vkCmdDispatch(cmd, gx, gy, 1);
+  }
   return true;
 }
 
@@ -4890,7 +4928,7 @@ static void render_blur_segments(
         .dst_width = dst_w,
         .dst_height = dst_h,
     };
-    if (vk_dispatch_blur_compute(pass, &src_fb->image, &dst_buffer->image, &push)) {
+    if (vk_dispatch_blur_compute(pass, &src_fb->image, &dst_buffer->image, &push, options->clip)) {
       TRACY_BOTH_ZONES_END;
       fx_options->current_buffer = dst_buffer;
       return;
@@ -4905,7 +4943,7 @@ static void render_blur_segments(
         .dst_width = dst_w,
         .dst_height = dst_h,
     };
-    if (vk_dispatch_blur_compute(pass, &src_fb->image, &dst_buffer->image, &push)) {
+    if (vk_dispatch_blur_compute(pass, &src_fb->image, &dst_buffer->image, &push, options->clip)) {
       TRACY_BOTH_ZONES_END;
       fx_options->current_buffer = dst_buffer;
       return;

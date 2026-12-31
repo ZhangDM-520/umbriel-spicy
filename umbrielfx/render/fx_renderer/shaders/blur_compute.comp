@@ -13,6 +13,10 @@ layout(push_constant) uniform BlurPush {
   int mode;
   int dst_width;
   int dst_height;
+  int dst_offset_x;
+  int dst_offset_y;
+  int dst_max_x;
+  int dst_max_y;
 };
 
 vec4 sample_texel(vec2 uv) {
@@ -20,8 +24,8 @@ vec4 sample_texel(vec2 uv) {
 }
 
 void main() {
-  ivec2 coord = ivec2(gl_GlobalInvocationID.xy);
-  if (coord.x >= dst_width || coord.y >= dst_height) {
+  ivec2 coord = ivec2(dst_offset_x, dst_offset_y) + ivec2(gl_GlobalInvocationID.xy);
+  if (coord.x >= dst_max_x || coord.y >= dst_max_y) {
     return;
   }
 

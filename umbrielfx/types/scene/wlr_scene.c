@@ -3468,10 +3468,16 @@ void render_background(
     struct wlr_render_pass* render_pass, const struct wlr_scene* scene, const struct wlr_buffer* buffer,
     const pixman_region32_t* clip, enum wlr_render_blend_mode blend_mode
 ) {
+  if (clip != NULL && !pixman_region32_not_empty(clip)) {
+    return;
+  }
+  const struct fx_gles_render_pass* fx_pass = fx_get_render_pass(render_pass);
+  const int width = buffer != NULL ? buffer->width : fx_framebuffer_width(fx_pass->buffer);
+  const int height = buffer != NULL ? buffer->height : fx_framebuffer_height(fx_pass->buffer);
   wlr_render_pass_add_rect(
       render_pass,
       &(struct wlr_render_rect_options){
-          .box = {.width = buffer->width, .height = buffer->height},
+          .box = {.width = width, .height = height},
           .color =
               {
                   .r = scene->background_color[0],

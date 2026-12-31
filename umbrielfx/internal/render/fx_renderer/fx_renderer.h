@@ -75,6 +75,14 @@ struct fx_framebuffer {
   struct wlr_addon addon;
 };
 
+static inline int fx_framebuffer_width(const struct fx_framebuffer* fb) {
+  return fb->buffer != NULL ? fb->buffer->width : fb->image.width;
+}
+
+static inline int fx_framebuffer_height(const struct fx_framebuffer* fb) {
+  return fb->buffer != NULL ? fb->buffer->height : fb->image.height;
+}
+
 void fx_framebuffer_get_or_create_custom(
     struct fx_renderer* fx_renderer, struct wlr_allocator* allocator, int width, int height, uint32_t format,
     struct fx_framebuffer** fx_buffer, bool* failed

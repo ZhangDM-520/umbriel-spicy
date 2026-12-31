@@ -73,7 +73,7 @@ static void drop_framebuffer(struct fx_framebuffer** buffer) {
 
 struct fx_framebuffer*
 fx_scratch_acquire(struct fx_offscreen_buffers* fbos, int width, int height, uint32_t drm_format) {
-  if (fbos == NULL || fbos->allocator == NULL || width <= 0 || height <= 0) {
+  if (fbos == NULL || fbos->renderer == NULL || width <= 0 || height <= 0) {
     return NULL;
   }
 
@@ -93,7 +93,7 @@ fx_scratch_acquire(struct fx_offscreen_buffers* fbos, int width, int height, uin
 
   struct fx_framebuffer* fb = NULL;
   bool failed = false;
-  fx_framebuffer_get_or_create_custom(fbos->renderer, fbos->allocator, width, height, drm_format, &fb, &failed);
+  fx_framebuffer_get_or_create_custom(fbos->renderer, NULL, width, height, drm_format, &fb, &failed);
   if (failed || fb == NULL) {
     return NULL;
   }

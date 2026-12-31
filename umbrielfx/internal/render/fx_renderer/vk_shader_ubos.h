@@ -24,6 +24,21 @@ struct vk_blur1_frag_ubo {
 };
 _Static_assert(sizeof(struct vk_blur1_frag_ubo) == 32, "vk_blur1_frag_ubo size mismatch");
 
+struct vk_blur_comp_push {
+  float sample_bounds[4];
+  float halfpixel[2];
+  float uv_scale[2];
+  float radius;
+  int32_t mode;
+  int32_t dst_width;
+  int32_t dst_height;
+  int32_t dst_offset_x;
+  int32_t dst_offset_y;
+  int32_t dst_max_x;
+  int32_t dst_max_y;
+};
+_Static_assert(sizeof(struct vk_blur_comp_push) == 64, "vk_blur_comp_push size mismatch");
+
 struct vk_blur2_frag_ubo {
   float sample_bounds[4];
   float halfpixel[2];

@@ -497,7 +497,7 @@ struct fx_vk_staging {
   void* mapped;
   VkDeviceSize offset;
   VkDeviceSize size;
-  bool persistent;
+  int pool_idx; // >= 0: pooled upload slot, -2: dedicated readback buffer, -1: transient
 };
 
 static VkDeviceSize align_up_size(VkDeviceSize val, VkDeviceSize align) { return ((val + align - 1) / align) * align; }
@@ -521,53 +521,69 @@ static bool create_staging_buffer(
   );
 }
 
-static void ensure_persistent_staging(struct fx_vk_device* vk, VkDeviceSize size) {
-  if (!vk->staging_init_attempted && size <= FX_VK_STAGING_BUFFER_SIZE) {
-    vk->staging_init_attempted = true;
-    if (create_staging_buffer(
-            vk, FX_VK_STAGING_BUFFER_SIZE, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-            &vk->staging_buf, &vk->staging_mem, &vk->staging_map
-        )) {
-      vk->staging_size = FX_VK_STAGING_BUFFER_SIZE;
-    } else {
-      wlr_log(
-          WLR_DEBUG, "Failed to allocate %u-byte persistent Vulkan staging buffer; using transient fallback",
-          FX_VK_STAGING_BUFFER_SIZE
-      );
-      vk->staging_buf = VK_NULL_HANDLE;
-      vk->staging_mem = VK_NULL_HANDLE;
-      vk->staging_map = NULL;
-      vk->staging_size = 0;
-    }
+#define FX_VK_STAGING_TRANSIENT (-1)
+#define FX_VK_STAGING_READBACK (-2)
+
+static size_t staging_size_class(VkDeviceSize size) {
+  if (size <= FX_VK_STAGING_BUFFER_MIN_SIZE) {
+    return FX_VK_STAGING_BUFFER_MIN_SIZE;
   }
+  if (size <= 32u * 1024u * 1024u) {
+    return 32u * 1024u * 1024u;
+  }
+  return FX_VK_STAGING_POOL_MAX_SINGLE;
 }
 
-static bool
-staging_acquire(struct fx_vk_device* vk, VkDeviceSize size, VkBufferUsageFlags usage, struct fx_vk_staging* out) {
-  memset(out, 0, sizeof(*out));
-  ensure_persistent_staging(vk, size);
-  if (vk->staging_buf != VK_NULL_HANDLE && vk->staging_map != NULL && !vk->staging_in_use && size <= vk->staging_size) {
-    if (vk->staging_last_timeline != 0) {
-      if (fx_vk_wait_timeline(vk, vk->staging_last_timeline) != VK_SUCCESS) {
-        return false;
-      }
-      vk->staging_last_timeline = 0;
-    }
-    vk->staging_offset = 0;
-    vk->staging_in_use = true;
-    out->buf = vk->staging_buf;
-    out->mem = vk->staging_mem;
-    out->mapped = vk->staging_map;
-    out->offset = 0;
-    out->size = size;
-    out->persistent = true;
-    return true;
+static void staging_pool_evict(struct fx_vk_device* vk, uint32_t idx) {
+  struct fx_vk_staging_slot* slot = &vk->staging_pool[idx];
+  if (slot->mapped && slot->mem) {
+    vkUnmapMemory(vk->dev, slot->mem);
   }
-  if (!create_staging_buffer(vk, size, usage, &out->buf, &out->mem, &out->mapped)) {
+  if (slot->buf) {
+    vkDestroyBuffer(vk->dev, slot->buf, NULL);
+  }
+  if (slot->mem) {
+    vkFreeMemory(vk->dev, slot->mem, NULL);
+  }
+  vk->staging_pool_bytes -= slot->size;
+  uint32_t last = vk->staging_pool_count - 1;
+  if (idx < last) {
+    vk->staging_pool[idx] = vk->staging_pool[last];
+  }
+  memset(&vk->staging_pool[last], 0, sizeof(vk->staging_pool[last]));
+  vk->staging_pool_count--;
+}
+
+static bool staging_pool_alloc_slot(
+    struct fx_vk_device* vk, size_t alloc_size, VkDeviceSize size, struct fx_vk_staging* out
+) {
+  if (vk->staging_pool_count >= FX_VK_STAGING_POOL_MAX_BUFFERS
+      || vk->staging_pool_bytes + alloc_size > FX_VK_STAGING_POOL_MAX_BYTES) {
     return false;
   }
+  VkBuffer buf = VK_NULL_HANDLE;
+  VkDeviceMemory mem = VK_NULL_HANDLE;
+  void* mapped = NULL;
+  if (!create_staging_buffer(vk, alloc_size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, &buf, &mem, &mapped)) {
+    return false;
+  }
+  uint32_t idx = vk->staging_pool_count++;
+  vk->staging_pool[idx] = (struct fx_vk_staging_slot){
+      .buf = buf,
+      .mem = mem,
+      .mapped = mapped,
+      .size = alloc_size,
+      .offset = 0,
+      .retire_timeline = 0,
+      .in_use = true,
+  };
+  vk->staging_pool_bytes += alloc_size;
+  out->buf = buf;
+  out->mem = mem;
+  out->mapped = mapped;
   out->offset = 0;
   out->size = size;
+  out->pool_idx = (int)idx;
   return true;
 }
 
@@ -575,39 +591,214 @@ static bool staging_acquire_async(
     struct fx_vk_device* vk, VkDeviceSize size, VkDeviceSize align, VkBufferUsageFlags usage, struct fx_vk_staging* out
 ) {
   memset(out, 0, sizeof(*out));
-  ensure_persistent_staging(vk, size);
-  if (vk->staging_buf != VK_NULL_HANDLE && vk->staging_map != NULL && !vk->staging_in_use && size <= vk->staging_size) {
-    VkDeviceSize offset = align_up_size(vk->staging_offset, align);
-    if (offset + size > vk->staging_size) {
-      if (vk->staging_last_timeline != 0) {
-        if (fx_vk_wait_timeline(vk, vk->staging_last_timeline) != VK_SUCCESS) {
-          return false;
-        }
-        vk->staging_last_timeline = 0;
+  out->pool_idx = FX_VK_STAGING_TRANSIENT;
+
+  if (size <= FX_VK_STAGING_POOL_MAX_SINGLE) {
+    uint64_t completed = 0;
+    if (vk->timeline_sem != VK_NULL_HANDLE) {
+      if (vkGetSemaphoreCounterValue(vk->dev, vk->timeline_sem, &completed) != VK_SUCCESS) {
+        completed = 0;
       }
-      vk->staging_offset = 0;
-      offset = 0;
     }
-    vk->staging_in_use = true;
-    out->buf = vk->staging_buf;
-    out->mem = vk->staging_mem;
-    out->mapped = (uint8_t*)vk->staging_map + offset;
-    out->offset = offset;
-    out->size = size;
-    out->persistent = true;
-    return true;
+
+    for (uint32_t i = 0; i < vk->staging_pool_count; i++) {
+      struct fx_vk_staging_slot* slot = &vk->staging_pool[i];
+      if (!slot->in_use && slot->retire_timeline != 0 && completed >= slot->retire_timeline) {
+        slot->retire_timeline = 0;
+        slot->offset = 0;
+      }
+    }
+
+    // Prefer an already-retired pooled buffer with smallest fitting size.
+    int best_retired = -1;
+    for (uint32_t i = 0; i < vk->staging_pool_count; i++) {
+      struct fx_vk_staging_slot* slot = &vk->staging_pool[i];
+      if (!slot->in_use && slot->retire_timeline == 0 && slot->size >= size) {
+        if (best_retired < 0 || slot->size < vk->staging_pool[best_retired].size) {
+          best_retired = (int)i;
+        }
+      }
+    }
+    if (best_retired >= 0) {
+      struct fx_vk_staging_slot* slot = &vk->staging_pool[best_retired];
+      slot->in_use = true;
+      out->buf = slot->buf;
+      out->mem = slot->mem;
+      out->mapped = slot->mapped;
+      out->offset = 0;
+      out->size = size;
+      out->pool_idx = best_retired;
+      return true;
+    }
+
+    // Reuse remaining space in an in-flight pooled buffer without waiting.
+    int best_bump = -1;
+    VkDeviceSize best_bump_off = 0;
+    for (uint32_t i = 0; i < vk->staging_pool_count; i++) {
+      struct fx_vk_staging_slot* slot = &vk->staging_pool[i];
+      if (slot->in_use) {
+        continue;
+      }
+      VkDeviceSize off = align_up_size(slot->offset, align);
+      if (off + size <= slot->size) {
+        if (best_bump < 0 || slot->size < vk->staging_pool[best_bump].size) {
+          best_bump = (int)i;
+          best_bump_off = off;
+        }
+      }
+    }
+    if (best_bump >= 0) {
+      struct fx_vk_staging_slot* slot = &vk->staging_pool[best_bump];
+      slot->in_use = true;
+      out->buf = slot->buf;
+      out->mem = slot->mem;
+      out->mapped = (uint8_t*)slot->mapped + best_bump_off;
+      out->offset = best_bump_off;
+      out->size = size;
+      out->pool_idx = best_bump;
+      return true;
+    }
+
+    size_t alloc_size = staging_size_class(size);
+
+    // Allocate a new pooled buffer if within count and byte caps.
+    if (staging_pool_alloc_slot(vk, alloc_size, size, out)) {
+      return true;
+    }
+
+    // Pool is full: wait on the oldest in-flight buffer whose size >= requested.
+    int oldest_fit = -1;
+    for (uint32_t i = 0; i < vk->staging_pool_count; i++) {
+      struct fx_vk_staging_slot* slot = &vk->staging_pool[i];
+      if (!slot->in_use && slot->size >= size) {
+        if (oldest_fit < 0 || slot->retire_timeline < vk->staging_pool[oldest_fit].retire_timeline) {
+          oldest_fit = (int)i;
+        }
+      }
+    }
+    if (oldest_fit >= 0) {
+      struct fx_vk_staging_slot* slot = &vk->staging_pool[oldest_fit];
+      if (slot->retire_timeline != 0 && fx_vk_wait_timeline(vk, slot->retire_timeline) != VK_SUCCESS) {
+        return false;
+      }
+      slot->retire_timeline = 0;
+      slot->offset = 0;
+      slot->in_use = true;
+      out->buf = slot->buf;
+      out->mem = slot->mem;
+      out->mapped = slot->mapped;
+      out->offset = 0;
+      out->size = size;
+      out->pool_idx = oldest_fit;
+      return true;
+    }
+
+    // No existing slot is large enough: evict smaller slots to make room for alloc_size.
+    while (vk->staging_pool_count > 0
+           && (vk->staging_pool_count >= FX_VK_STAGING_POOL_MAX_BUFFERS
+               || vk->staging_pool_bytes + alloc_size > FX_VK_STAGING_POOL_MAX_BYTES)) {
+      int victim = -1;
+      for (uint32_t i = 0; i < vk->staging_pool_count; i++) {
+        struct fx_vk_staging_slot* slot = &vk->staging_pool[i];
+        if (slot->in_use) {
+          continue;
+        }
+        if (victim < 0 || slot->retire_timeline < vk->staging_pool[victim].retire_timeline) {
+          victim = (int)i;
+        }
+      }
+      if (victim < 0) {
+        break;
+      }
+      if (vk->staging_pool[victim].retire_timeline != 0
+          && fx_vk_wait_timeline(vk, vk->staging_pool[victim].retire_timeline) != VK_SUCCESS) {
+        return false;
+      }
+      staging_pool_evict(vk, (uint32_t)victim);
+    }
+
+    if (staging_pool_alloc_slot(vk, alloc_size, size, out)) {
+      return true;
+    }
   }
+
   if (!create_staging_buffer(vk, size, usage, &out->buf, &out->mem, &out->mapped)) {
     return false;
   }
   out->offset = 0;
   out->size = size;
+  out->pool_idx = FX_VK_STAGING_TRANSIENT;
+  return true;
+}
+
+static void staging_release_async(struct fx_vk_device* vk, struct fx_vk_staging* st, uint64_t signal_timeline) {
+  if (st->pool_idx >= 0 && (uint32_t)st->pool_idx < vk->staging_pool_count) {
+    struct fx_vk_staging_slot* slot = &vk->staging_pool[st->pool_idx];
+    slot->offset = (size_t)(st->offset + st->size);
+    slot->retire_timeline = signal_timeline;
+    slot->in_use = false;
+  }
+  memset(st, 0, sizeof(*st));
+  st->pool_idx = FX_VK_STAGING_TRANSIENT;
+}
+
+static bool readback_acquire(struct fx_vk_device* vk, VkDeviceSize size, struct fx_vk_staging* out) {
+  memset(out, 0, sizeof(*out));
+  out->pool_idx = FX_VK_STAGING_TRANSIENT;
+
+  if (!vk->readback_in_use && size <= FX_VK_READBACK_MAX_SIZE) {
+    if (vk->readback_buf == VK_NULL_HANDLE || size > vk->readback_size) {
+      VkDeviceSize alloc_size = align_up_size(size, 64u * 1024u);
+      if (alloc_size > FX_VK_READBACK_MAX_SIZE) {
+        alloc_size = FX_VK_READBACK_MAX_SIZE;
+      }
+      if (vk->readback_mapped && vk->readback_mem) {
+        vkUnmapMemory(vk->dev, vk->readback_mem);
+        vk->readback_mapped = NULL;
+      }
+      if (vk->readback_buf) {
+        vkDestroyBuffer(vk->dev, vk->readback_buf, NULL);
+        vk->readback_buf = VK_NULL_HANDLE;
+      }
+      if (vk->readback_mem) {
+        vkFreeMemory(vk->dev, vk->readback_mem, NULL);
+        vk->readback_mem = VK_NULL_HANDLE;
+      }
+      vk->readback_size = 0;
+
+      if (create_staging_buffer(
+              vk, alloc_size, VK_BUFFER_USAGE_TRANSFER_DST_BIT, &vk->readback_buf, &vk->readback_mem,
+              &vk->readback_mapped
+          )) {
+        vk->readback_size = (size_t)alloc_size;
+      }
+    }
+    if (vk->readback_buf != VK_NULL_HANDLE && vk->readback_mapped != NULL && size <= vk->readback_size) {
+      vk->readback_in_use = true;
+      out->buf = vk->readback_buf;
+      out->mem = vk->readback_mem;
+      out->mapped = vk->readback_mapped;
+      out->offset = 0;
+      out->size = size;
+      out->pool_idx = FX_VK_STAGING_READBACK;
+      return true;
+    }
+  }
+
+  if (!create_staging_buffer(vk, size, VK_BUFFER_USAGE_TRANSFER_DST_BIT, &out->buf, &out->mem, &out->mapped)) {
+    return false;
+  }
+  out->offset = 0;
+  out->size = size;
+  out->pool_idx = FX_VK_STAGING_TRANSIENT;
   return true;
 }
 
 static void staging_release(struct fx_vk_device* vk, struct fx_vk_staging* st) {
-  if (st->persistent) {
-    vk->staging_in_use = false;
+  if (st->pool_idx >= 0 && (uint32_t)st->pool_idx < vk->staging_pool_count) {
+    vk->staging_pool[st->pool_idx].in_use = false;
+  } else if (st->pool_idx == FX_VK_STAGING_READBACK) {
+    vk->readback_in_use = false;
   } else {
     if (st->mem != VK_NULL_HANDLE) {
       vkUnmapMemory(vk->dev, st->mem);
@@ -618,6 +809,7 @@ static void staging_release(struct fx_vk_device* vk, struct fx_vk_staging* st) {
     }
   }
   memset(st, 0, sizeof(*st));
+  st->pool_idx = FX_VK_STAGING_TRANSIENT;
 }
 
 #ifdef VK_VERSION_1_4
@@ -674,8 +866,8 @@ bool fx_vk_image_upload_shm(
 #ifdef VK_VERSION_1_4
   bool host_coherent = (img->layout == VK_IMAGE_LAYOUT_UNDEFINED)
       || (img->layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
-          && img->last_stage == VK_PIPELINE_STAGE_2_HOST_BIT
-          && img->last_access == VK_ACCESS_2_HOST_WRITE_BIT);
+          && (img->last_access == VK_ACCESS_2_HOST_WRITE_BIT
+              || img->last_access == VK_ACCESS_2_SHADER_SAMPLED_READ_BIT));
   if (img->has_host_transfer && !img->foreign_owned && host_coherent && (stride % fmt->bytes_per_pixel) == 0
       && (height == 1 || stride >= (uint32_t)width * fmt->bytes_per_pixel)
       && host_wait_image_idle(img) && host_ensure_shader_read_layout(img)) {
@@ -729,7 +921,7 @@ bool fx_vk_image_upload_shm(
   }
 
   uint32_t async_slot = 0;
-  bool use_async = staging.persistent && img->vk->timeline_sem != VK_NULL_HANDLE;
+  bool use_async = (staging.pool_idx >= 0) && img->vk->timeline_sem != VK_NULL_HANDLE;
   VkCommandBuffer cmd = use_async ? fx_vk_begin_oneshot_async(img->vk, &async_slot) : fx_vk_begin_oneshot(img->vk);
   if (cmd == VK_NULL_HANDLE) {
     staging_release(img->vk, &staging);
@@ -777,11 +969,13 @@ bool fx_vk_image_upload_shm(
     if (res == VK_SUCCESS) {
       ok = true;
       img->last_write_timeline = timeline_val;
-      img->vk->staging_offset = staging.offset + staging.size;
-      img->vk->staging_last_timeline = timeline_val;
+      staging_release_async(img->vk, &staging, timeline_val);
+    } else {
+      staging_release(img->vk, &staging);
     }
   } else {
     ok = fx_vk_end_oneshot(img->vk, cmd);
+    staging_release(img->vk, &staging);
   }
   if (!ok) {
     img->layout = prev_layout;
@@ -789,7 +983,6 @@ bool fx_vk_image_upload_shm(
     img->last_access = prev_access;
     img->foreign_owned = prev_foreign;
   }
-  staging_release(img->vk, &staging);
   return ok;
 }
 
@@ -807,8 +1000,8 @@ bool fx_vk_image_upload_shm_regions(
 #ifdef VK_VERSION_1_4
   bool host_coherent = (img->layout == VK_IMAGE_LAYOUT_UNDEFINED)
       || (img->layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
-          && img->last_stage == VK_PIPELINE_STAGE_2_HOST_BIT
-          && img->last_access == VK_ACCESS_2_HOST_WRITE_BIT);
+          && (img->last_access == VK_ACCESS_2_HOST_WRITE_BIT
+              || img->last_access == VK_ACCESS_2_SHADER_SAMPLED_READ_BIT));
   if (img->has_host_transfer && !img->foreign_owned && host_coherent && (src_stride % bpp) == 0) {
     bool stride_ok = true;
     int non_empty = 0;
@@ -950,7 +1143,7 @@ bool fx_vk_image_upload_shm_regions(
   }
 
   uint32_t async_slot = 0;
-  bool use_async = staging.persistent && vk->timeline_sem != VK_NULL_HANDLE;
+  bool use_async = (staging.pool_idx >= 0) && vk->timeline_sem != VK_NULL_HANDLE;
   VkCommandBuffer cmd = use_async ? fx_vk_begin_oneshot_async(vk, &async_slot) : fx_vk_begin_oneshot(vk);
   if (cmd == VK_NULL_HANDLE) {
     staging_release(vk, &staging);
@@ -987,11 +1180,13 @@ bool fx_vk_image_upload_shm_regions(
     if (res == VK_SUCCESS) {
       ok = true;
       img->last_write_timeline = timeline_val;
-      vk->staging_offset = staging.offset + staging.size;
-      vk->staging_last_timeline = timeline_val;
+      staging_release_async(vk, &staging, timeline_val);
+    } else {
+      staging_release(vk, &staging);
     }
   } else {
     ok = fx_vk_end_oneshot(vk, cmd);
+    staging_release(vk, &staging);
   }
   if (!ok) {
     img->layout = prev_layout;
@@ -999,7 +1194,6 @@ bool fx_vk_image_upload_shm_regions(
     img->last_access = prev_access;
     img->foreign_owned = prev_foreign;
   }
-  staging_release(vk, &staging);
   if (heap_regions) {
     free(regions);
   }
@@ -1055,7 +1249,7 @@ bool fx_vk_image_readback(
   VkDeviceSize buf_size = (VkDeviceSize)row_bytes * (VkDeviceSize)height;
 
   struct fx_vk_staging staging;
-  if (!staging_acquire(img->vk, buf_size, VK_BUFFER_USAGE_TRANSFER_DST_BIT, &staging)) {
+  if (!readback_acquire(img->vk, buf_size, &staging)) {
     return false;
   }
 

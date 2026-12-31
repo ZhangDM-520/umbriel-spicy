@@ -62,7 +62,8 @@ static struct wlr_box animation_capture_box(
     const struct render_data* data, struct scene_animation* animation, struct wlr_box box, bool shadow
 ) {
   const struct fx_gles_render_pass* pass = fx_get_render_pass(data->render_pass);
-  const int target_w = pass->buffer->buffer->width, target_h = pass->buffer->buffer->height;
+  const int target_w = fx_framebuffer_width(pass->buffer);
+  const int target_h = fx_framebuffer_height(pass->buffer);
   const struct wlr_box target = {.width = target_w, .height = target_h};
   struct wlr_box clipped;
   if (!wlr_box_intersection(&clipped, &box, &target)) {
@@ -204,7 +205,10 @@ static bool drag_offscreen_capture_box(
   const int subtree_expand = scene_subtree_effect_expand(animation->node);
   const int undeformed_expand = own_non_drag > subtree_expand ? own_non_drag : subtree_expand;
   const struct wlr_box raw_box = region_to_buffer_box(bounds, undeformed_expand, data);
-  const struct wlr_box target = {.width = pass->buffer->buffer->width, .height = pass->buffer->buffer->height};
+  const struct wlr_box target = {
+      .width = fx_framebuffer_width(pass->buffer),
+      .height = fx_framebuffer_height(pass->buffer),
+  };
   if (wlr_box_empty(&raw_box) || wlr_box_contains_box(&target, &raw_box)) {
     return false;
   }
@@ -629,7 +633,9 @@ static bool kept_result_complete(
   struct wlr_box drawn = fx_effect_composite_drawn_box(box, &key->logical_box, key->expand);
   pixman_region32_t missing;
   pixman_region32_init_rect(&missing, drawn.x, drawn.y, drawn.width, drawn.height);
-  pixman_region32_intersect_rect(&missing, &missing, 0, 0, pass->buffer->buffer->width, pass->buffer->buffer->height);
+  const int miss_w = fx_framebuffer_width(pass->buffer);
+  const int miss_h = fx_framebuffer_height(pass->buffer);
+  pixman_region32_intersect_rect(&missing, &missing, 0, 0, miss_w, miss_h);
   if (ancestor_clip != NULL) {
     pixman_region32_intersect(&missing, &missing, ancestor_clip);
   }
@@ -946,7 +952,9 @@ void render_animated_range(
       if (isolated) {
         struct render_data backdrop = *data;
         backdrop.backdrop_group = animation->isolation_group;
-        pixman_region32_init_rect(&backdrop.damage, 0, 0, pass->buffer->buffer->width, pass->buffer->buffer->height);
+        const int bd_w = fx_framebuffer_width(pass->buffer);
+        const int bd_h = fx_framebuffer_height(pass->buffer);
+        pixman_region32_init_rect(&backdrop.damage, 0, 0, bd_w, bd_h);
         render_background(
             data->render_pass, animation->scene, pass->buffer->buffer, &backdrop.damage, WLR_RENDER_BLEND_MODE_NONE
         );
@@ -980,8 +988,10 @@ void render_animated_range(
       if (support > 0 && !wlr_box_empty(&anim_box)) {
         // Keep the native pyramid on the parent's texel grid: a moving capture
         // origin must not change the phase of the downsampled blur.
-        const int right = MIN(pass->buffer->buffer->width, (anim_box.x + anim_box.width + grid - 1) / grid * grid);
-        const int bottom = MIN(pass->buffer->buffer->height, (anim_box.y + anim_box.height + grid - 1) / grid * grid);
+        const int buf_w = fx_framebuffer_width(pass->buffer);
+        const int buf_h = fx_framebuffer_height(pass->buffer);
+        const int right = MIN(buf_w, (anim_box.x + anim_box.width + grid - 1) / grid * grid);
+        const int bottom = MIN(buf_h, (anim_box.y + anim_box.height + grid - 1) / grid * grid);
         anim_box.x = anim_box.x / grid * grid;
         anim_box.y = anim_box.y / grid * grid;
         anim_box.width = right - anim_box.x;
@@ -1427,7 +1437,10 @@ void render_workspace_scene(const struct wlr_scene_output_state_options* options
       .shader = from->shaders[slot],
       .parameters = &from->parameters[slot],
       .audio = data->audio,
-      .box = {.width = pass->buffer->buffer->width, .height = pass->buffer->buffer->height},
+      .box = {
+          .width = fx_framebuffer_width(pass->buffer),
+          .height = fx_framebuffer_height(pass->buffer),
+      },
       .logical_box = {.width = data->logical.width, .height = data->logical.height},
       .transform = data->transform,
       .capture_clip = &data->damage,

@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "render/vk/vk_device.h"
 
+#include "render/fx_renderer/vk_shader_ubos.h"
 #include "util/env.h"
 
 #include <drm_fourcc.h>
@@ -1063,7 +1064,7 @@ struct fx_vk_device* fx_vk_device_create(int drm_fd, bool force_software) {
   VkPushConstantRange blur_comp_pc = {
       .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
       .offset = 0,
-      .size = 48,
+      .size = sizeof(struct vk_blur_comp_push),
   };
   VkPipelineLayoutCreateInfo bcpl_info = {
       .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
@@ -1127,7 +1128,12 @@ void fx_vk_device_destroy(struct fx_vk_device* vk) {
     vk->shaderc_compiler = NULL;
   }
   if (vk->dev != VK_NULL_HANDLE) {
-    uint64_t pending_timeline = vk->staging_last_timeline;
+    uint64_t pending_timeline = 0;
+    for (uint32_t i = 0; i < vk->staging_pool_count; i++) {
+      if (vk->staging_pool[i].retire_timeline > pending_timeline) {
+        pending_timeline = vk->staging_pool[i].retire_timeline;
+      }
+    }
     for (uint32_t i = 0; i < FX_VK_ASYNC_ONESHOT_SLOTS; i++) {
       if (vk->async_oneshots[i].timeline_val > pending_timeline) {
         pending_timeline = vk->async_oneshots[i].timeline_val;
@@ -1168,23 +1174,41 @@ void fx_vk_device_destroy(struct fx_vk_device* vk) {
     if (vk->desc_pool) {
       vkDestroyDescriptorPool(vk->dev, vk->desc_pool, NULL);
     }
-    if (vk->staging_map && vk->staging_mem) {
-      vkUnmapMemory(vk->dev, vk->staging_mem);
-      vk->staging_map = NULL;
+    for (uint32_t i = 0; i < vk->staging_pool_count; i++) {
+      struct fx_vk_staging_slot* slot = &vk->staging_pool[i];
+      if (slot->mapped && slot->mem) {
+        vkUnmapMemory(vk->dev, slot->mem);
+        slot->mapped = NULL;
+      }
+      if (slot->buf) {
+        vkDestroyBuffer(vk->dev, slot->buf, NULL);
+        slot->buf = VK_NULL_HANDLE;
+      }
+      if (slot->mem) {
+        vkFreeMemory(vk->dev, slot->mem, NULL);
+        slot->mem = VK_NULL_HANDLE;
+      }
+      slot->size = 0;
+      slot->offset = 0;
+      slot->retire_timeline = 0;
+      slot->in_use = false;
     }
-    if (vk->staging_buf) {
-      vkDestroyBuffer(vk->dev, vk->staging_buf, NULL);
-      vk->staging_buf = VK_NULL_HANDLE;
+    vk->staging_pool_count = 0;
+    vk->staging_pool_bytes = 0;
+    if (vk->readback_mapped && vk->readback_mem) {
+      vkUnmapMemory(vk->dev, vk->readback_mem);
+      vk->readback_mapped = NULL;
     }
-    if (vk->staging_mem) {
-      vkFreeMemory(vk->dev, vk->staging_mem, NULL);
-      vk->staging_mem = VK_NULL_HANDLE;
+    if (vk->readback_buf) {
+      vkDestroyBuffer(vk->dev, vk->readback_buf, NULL);
+      vk->readback_buf = VK_NULL_HANDLE;
     }
-    vk->staging_size = 0;
-    vk->staging_offset = 0;
-    vk->staging_last_timeline = 0;
-    vk->staging_in_use = false;
-    vk->staging_init_attempted = false;
+    if (vk->readback_mem) {
+      vkFreeMemory(vk->dev, vk->readback_mem, NULL);
+      vk->readback_mem = VK_NULL_HANDLE;
+    }
+    vk->readback_size = 0;
+    vk->readback_in_use = false;
     for (uint32_t i = 0; i < FX_VK_ASYNC_ONESHOT_SLOTS; i++) {
       vk->async_oneshots[i].cmd = VK_NULL_HANDLE;
       vk->async_oneshots[i].timeline_val = 0;

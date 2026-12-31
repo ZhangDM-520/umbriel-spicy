@@ -14,11 +14,25 @@
     | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT)
 #define FX_VK_MAX_FRAMES_IN_FLIGHT 3
 #define FX_VK_ASYNC_ONESHOT_SLOTS 4
-#define FX_VK_STAGING_BUFFER_SIZE (16u * 1024u * 1024u)
+#define FX_VK_STAGING_POOL_MAX_BUFFERS 4
+#define FX_VK_STAGING_POOL_MAX_BYTES (96u * 1024u * 1024u)
+#define FX_VK_STAGING_POOL_MAX_SINGLE (64u * 1024u * 1024u)
+#define FX_VK_STAGING_BUFFER_MIN_SIZE (16u * 1024u * 1024u)
+#define FX_VK_READBACK_MAX_SIZE (64u * 1024u * 1024u)
 
 struct fx_vk_async_oneshot {
   VkCommandBuffer cmd;
   uint64_t timeline_val;
+};
+
+struct fx_vk_staging_slot {
+  VkBuffer buf;
+  VkDeviceMemory mem;
+  void* mapped;
+  size_t size;
+  size_t offset;
+  uint64_t retire_timeline;
+  bool in_use;
 };
 
 struct fx_vk_format {
@@ -43,14 +57,15 @@ struct fx_vk_device {
   struct fx_vk_async_oneshot async_oneshots[FX_VK_ASYNC_ONESHOT_SLOTS];
   uint32_t async_oneshot_next;
 
-  VkBuffer staging_buf;
-  VkDeviceMemory staging_mem;
-  void* staging_map;
-  size_t staging_size;
-  size_t staging_offset;
-  uint64_t staging_last_timeline;
-  bool staging_in_use;
-  bool staging_init_attempted;
+  struct fx_vk_staging_slot staging_pool[FX_VK_STAGING_POOL_MAX_BUFFERS];
+  uint32_t staging_pool_count;
+  size_t staging_pool_bytes;
+
+  VkBuffer readback_buf;
+  VkDeviceMemory readback_mem;
+  void* readback_mapped;
+  size_t readback_size;
+  bool readback_in_use;
 
   VkSemaphore timeline_sem;
   uint64_t timeline_value;
