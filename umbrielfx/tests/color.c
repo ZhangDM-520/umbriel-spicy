@@ -2051,13 +2051,26 @@ static bool test_shared_output_buffers(struct fixture* fixture) {
   }
   struct fx_render_pass* fx_pass = fx_get_render_pass(pass);
   struct fx_offscreen_buffers* output_buffers = fx_pass->output_buffers;
-  struct fx_framebuffer* shared_blend = fx_pass->buffer;
   ok = check(output_buffers != NULL, "first output pass has output-local buffers") && ok;
-  ok = check(fx_pass->needs_full_damage, "first shared blend pass requests full damage") && ok;
+  ok = check(!fx_pass->needs_full_damage, "first shared blend pass defers full damage on direct path") && ok;
+  ok = check(fx_pass->direct_output_xform, "first output pass starts on the direct output path") && ok;
+  if (output_buffers != NULL) {
+    ok = check(output_buffers->blend_buffer == NULL, "first output pass defers shared blend buffer allocation") && ok;
+  }
+  wlr_render_pass_add_rect(
+      pass,
+      &(struct wlr_render_rect_options){
+          .box = {.width = TEST_WIDTH, .height = TEST_HEIGHT},
+          .color = {.r = 0.2f, .g = 0.2f, .b = 0.2f, .a = 1.0f},
+          .blend_mode = WLR_RENDER_BLEND_MODE_NONE,
+      }
+  );
+  struct fx_framebuffer* shared_blend = fx_pass->buffer;
+  ok = check(!fx_pass->direct_output_xform, "rect draw promotes first output pass to the blend buffer") && ok;
   if (output_buffers != NULL) {
     ok = check(output_buffers->blend_buffer == shared_blend, "first output pass targets the shared blend buffer") && ok;
   }
-  bool submitted = submit_solid_frame(pass, TEST_WIDTH, TEST_HEIGHT, 0.2f);
+  bool submitted = wlr_render_pass_submit(pass);
   ok = check(submitted, "submit first shared-output pass") && ok;
   if (!submitted) {
     goto out;
@@ -2073,9 +2086,18 @@ static bool test_shared_output_buffers(struct fixture* fixture) {
   }
   fx_pass = fx_get_render_pass(pass);
   ok = check(fx_pass->output_buffers == output_buffers, "second target reuses the output-local buffer set") && ok;
-  ok = check(fx_pass->buffer == shared_blend, "second target reuses the shared FP16 blend buffer") && ok;
   ok = check(!fx_pass->needs_full_damage, "valid shared blend skips repeated full damage") && ok;
-  submitted = submit_solid_frame(pass, TEST_WIDTH, TEST_HEIGHT, 0.4f);
+  ok = check(fx_pass->direct_output_xform, "second output pass starts on the direct output path") && ok;
+  wlr_render_pass_add_rect(
+      pass,
+      &(struct wlr_render_rect_options){
+          .box = {.width = TEST_WIDTH, .height = TEST_HEIGHT},
+          .color = {.r = 0.4f, .g = 0.4f, .b = 0.4f, .a = 1.0f},
+          .blend_mode = WLR_RENDER_BLEND_MODE_NONE,
+      }
+  );
+  ok = check(fx_pass->buffer == shared_blend, "second target reuses the shared FP16 blend buffer") && ok;
+  submitted = wlr_render_pass_submit(pass);
   ok = check(submitted, "submit second shared-output pass") && ok;
   if (!submitted) {
     goto out;
@@ -2089,12 +2111,21 @@ static bool test_shared_output_buffers(struct fixture* fixture) {
   fx_pass = fx_get_render_pass(pass);
   ok = check(fx_pass->output_buffers == NULL, "generic pass has no output-local buffers") && ok;
   ok = check(!fx_pass->needs_full_damage, "generic pass does not request output damage") && ok;
+  ok = check(fx_pass->direct_output_xform, "generic pass starts on the direct output path") && ok;
+  wlr_render_pass_add_rect(
+      pass,
+      &(struct wlr_render_rect_options){
+          .box = {.width = TEST_WIDTH, .height = TEST_HEIGHT},
+          .color = {.r = 0.6f, .g = 0.6f, .b = 0.6f, .a = 1.0f},
+          .blend_mode = WLR_RENDER_BLEND_MODE_NONE,
+      }
+  );
   ok = check(fx_pass->buffer != shared_blend, "generic pass does not borrow the output blend buffer") && ok;
   ok = check(
            fx_pass->output_buffer->blend_buffer == fx_pass->buffer, "generic pass keeps its blend buffer on the target"
        )
       && ok;
-  ok = check(submit_solid_frame(pass, TEST_WIDTH, TEST_HEIGHT, 0.6f), "submit generic transformed pass") && ok;
+  ok = check(wlr_render_pass_submit(pass), "submit generic transformed pass") && ok;
 
 out:
   wlr_color_transform_unref(transform);
@@ -2332,7 +2363,7 @@ static bool test_shared_output_transform_transition(struct fixture* fixture) {
   fx_pass = fx_get_render_pass(pass);
   ok = check(fx_pass->output_buffers == output_buffers, "transformed output pass returns to the same output buffers")
       && ok;
-  ok = check(fx_pass->needs_full_damage, "first transformed pass after SDR requests full damage") && ok;
+  ok = check(!fx_pass->needs_full_damage, "first transformed pass after SDR defers full damage on direct path") && ok;
   ok = check(submit_solid_frame(pass, TEST_WIDTH, TEST_HEIGHT, 0.4f), "submit transformed output pass after SDR") && ok;
 
 out:
@@ -2512,7 +2543,7 @@ static bool test_shared_sdr_capture_storage_change(struct fixture* fixture) {
     goto out;
   }
   fx_pass = fx_get_render_pass(pass);
-  ok = check(fx_pass->needs_full_damage, "resizing shared blend requests full damage") && ok;
+  ok = check(!fx_pass->needs_full_damage, "resizing shared blend defers full damage on direct path") && ok;
   fx_pass->output_buffer->capture_sdr = true;
   ok = check(submit_solid_frame(pass, TEST_WIDTH + 1, TEST_HEIGHT + 1, 0.4f), "submit resized capture-storage pass")
       && ok;
@@ -4328,6 +4359,153 @@ static bool test_blur_region_coverage(struct fixture* fixture, bool optimized, b
   return check(ok, "client region and panel coverage agree independently of alpha cutoff");
 }
 
+static bool test_direct_output_xform(struct fixture* fixture) {
+  const uint8_t tex_pixel[4] = {64, 128, 192, 255};
+  const uint8_t red_expected[4] = {0, 0, 255, 255};
+  struct wlr_color_primaries srgb;
+  wlr_color_primaries_from_named(&srgb, WLR_COLOR_NAMED_PRIMARIES_SRGB);
+
+  struct wlr_color_transform* transform =
+      wlr_color_transform_init_linear_to_inverse_eotf(WLR_COLOR_TRANSFER_FUNCTION_SRGB);
+  if (!check(transform != NULL, "create sRGB output transform")) {
+    return false;
+  }
+
+  struct wlr_texture* tex =
+      wlr_texture_from_pixels(fixture->renderer, DRM_FORMAT_XBGR8888, 4, 1, 1, tex_pixel);
+  struct wlr_buffer* direct_buf = create_output_buffer(fixture, DRM_FORMAT_ABGR8888, 8, 8);
+  struct wlr_buffer* blend_buf = create_output_buffer(fixture, DRM_FORMAT_ABGR8888, 8, 8);
+  struct wlr_buffer* promo_buf = create_output_buffer(fixture, DRM_FORMAT_ABGR8888, 8, 8);
+  if (!check(tex != NULL && direct_buf != NULL && blend_buf != NULL && promo_buf != NULL, "allocate test resources")) {
+    if (tex != NULL) wlr_texture_destroy(tex);
+    if (direct_buf != NULL) wlr_buffer_drop(direct_buf);
+    if (blend_buf != NULL) wlr_buffer_drop(blend_buf);
+    if (promo_buf != NULL) wlr_buffer_drop(promo_buf);
+    wlr_color_transform_unref(transform);
+    return false;
+  }
+
+  struct wlr_buffer_pass_options pass_opts = {.color_transform = transform};
+  bool ok = true;
+
+  // 1. Direct-output opaque texture draw + empty-clip rect preserves direct_output_xform.
+  struct wlr_render_pass* direct_pass = wlr_renderer_begin_buffer_pass(fixture->renderer, direct_buf, &pass_opts);
+  ok = check(direct_pass != NULL, "begin direct output pass") && ok;
+  if (direct_pass != NULL) {
+    struct fx_render_pass* fx_pass = fx_get_render_pass(direct_pass);
+    ok = check(fx_pass->direct_output_xform, "eligible pass starts in direct_output_xform") && ok;
+
+    pixman_region32_t empty_clip;
+    pixman_region32_init(&empty_clip);
+    wlr_render_pass_add_rect(
+        direct_pass,
+        &(struct wlr_render_rect_options){
+            .box = {0, 0, 8, 8},
+            .color = {1.0f, 0.0f, 0.0f, 1.0f},
+            .blend_mode = WLR_RENDER_BLEND_MODE_NONE,
+            .clip = &empty_clip,
+        }
+    );
+    pixman_region32_fini(&empty_clip);
+    ok = check(fx_pass->direct_output_xform && !fx_pass->direct_output_has_draws,
+               "empty-clip rect preserves direct_output_xform without draws") && ok;
+
+    wlr_render_pass_add_texture(
+        direct_pass,
+        &(struct wlr_render_texture_options){
+            .texture = tex,
+            .dst_box = {0, 0, 8, 8},
+            .blend_mode = WLR_RENDER_BLEND_MODE_NONE,
+            .transfer_function = WLR_COLOR_TRANSFER_FUNCTION_SRGB,
+            .primaries = &srgb,
+        }
+    );
+    ok = check(fx_pass->direct_output_xform && fx_pass->direct_output_has_draws,
+               "opaque texture stays on direct_output_xform") && ok;
+    ok = check(wlr_render_pass_submit(direct_pass), "submit direct output pass") && ok;
+  }
+
+  // 2. Blend-buffer reference path (forced by an initial non-empty rect in corner).
+  struct wlr_render_pass* blend_pass = wlr_renderer_begin_buffer_pass(fixture->renderer, blend_buf, &pass_opts);
+  ok = check(blend_pass != NULL, "begin blend output pass") && ok;
+  if (blend_pass != NULL) {
+    struct fx_render_pass* fx_pass = fx_get_render_pass(blend_pass);
+    wlr_render_pass_add_rect(
+        blend_pass,
+        &(struct wlr_render_rect_options){
+            .box = {0, 0, 1, 1},
+            .color = {0.0f, 0.0f, 0.0f, 1.0f},
+            .blend_mode = WLR_RENDER_BLEND_MODE_NONE,
+        }
+    );
+    ok = check(!fx_pass->direct_output_xform, "non-empty rect promotes to blend buffer") && ok;
+    wlr_render_pass_add_texture(
+        blend_pass,
+        &(struct wlr_render_texture_options){
+            .texture = tex,
+            .dst_box = {0, 0, 8, 8},
+            .blend_mode = WLR_RENDER_BLEND_MODE_NONE,
+            .transfer_function = WLR_COLOR_TRANSFER_FUNCTION_SRGB,
+            .primaries = &srgb,
+        }
+    );
+    ok = check(wlr_render_pass_submit(blend_pass), "submit blend output pass") && ok;
+  }
+
+  // 3. Mid-frame promotion with direct_output_has_draws == true.
+  struct wlr_render_pass* promo_pass = wlr_renderer_begin_buffer_pass(fixture->renderer, promo_buf, &pass_opts);
+  ok = check(promo_pass != NULL, "begin mid-frame promotion pass") && ok;
+  if (promo_pass != NULL) {
+    struct fx_render_pass* fx_pass = fx_get_render_pass(promo_pass);
+    wlr_render_pass_add_texture(
+        promo_pass,
+        &(struct wlr_render_texture_options){
+            .texture = tex,
+            .dst_box = {0, 0, 8, 8},
+            .blend_mode = WLR_RENDER_BLEND_MODE_NONE,
+            .transfer_function = WLR_COLOR_TRANSFER_FUNCTION_SRGB,
+            .primaries = &srgb,
+        }
+    );
+    ok = check(fx_pass->direct_output_xform && fx_pass->direct_output_has_draws,
+               "direct texture marks direct_output_has_draws before promotion") && ok;
+    wlr_render_pass_add_rect(
+        promo_pass,
+        &(struct wlr_render_rect_options){
+            .box = {0, 0, 4, 4},
+            .color = {1.0f, 0.0f, 0.0f, 1.0f},
+            .blend_mode = WLR_RENDER_BLEND_MODE_NONE,
+        }
+    );
+    ok = check(!fx_pass->direct_output_xform && !fx_pass->direct_output_has_draws,
+               "mid-frame rect promotes and clears direct_output_has_draws") && ok;
+    ok = check(wlr_render_pass_submit(promo_pass), "submit mid-frame promotion pass") && ok;
+  }
+
+  uint8_t direct_px[4] = {0};
+  uint8_t blend_px[4] = {0};
+  uint8_t promo_rect_px[4] = {0};
+  uint8_t promo_tex_px[4] = {0};
+  ok = ok && fixture_read_display_pixel(fixture, direct_buf, 4, 4, direct_px);
+  ok = ok && fixture_read_display_pixel(fixture, blend_buf, 4, 4, blend_px);
+  ok = ok && fixture_read_display_pixel(fixture, promo_buf, 2, 2, promo_rect_px);
+  ok = ok && fixture_read_display_pixel(fixture, promo_buf, 6, 6, promo_tex_px);
+
+  ok = check(ok && codes_close(direct_px, blend_px, 1),
+             "direct-output opaque texture matches blend-buffer output") && ok;
+  ok = check(ok && codes_close(promo_rect_px, red_expected, 1),
+             "mid-frame promoted rect renders red") && ok;
+  ok = check(ok && codes_close(promo_tex_px, direct_px, 1),
+             "mid-frame promotion preserves prior direct texture pixels") && ok;
+
+  wlr_texture_destroy(tex);
+  wlr_buffer_drop(direct_buf);
+  wlr_buffer_drop(blend_buf);
+  wlr_buffer_drop(promo_buf);
+  wlr_color_transform_unref(transform);
+  return ok;
+}
+
 int main(int argc, char* argv[]) {
   if (argc != 2) {
     fprintf(stderr, "usage: %s CASE\n", argv[0]);
@@ -4437,6 +4615,8 @@ int main(int argc, char* argv[]) {
     ok = test_sdr_composition_alpha_copy(&fixture);
   } else if (strcmp(argv[1], "sdr-composition-10bit-selection") == 0) {
     ok = test_sdr_composition_10bit_selection(&fixture);
+  } else if (strcmp(argv[1], "direct-output-xform") == 0) {
+    ok = test_direct_output_xform(&fixture);
   } else {
     fprintf(stderr, "unknown case: %s\n", argv[1]);
     ok = false;

@@ -198,6 +198,7 @@ endforeach
 
 vk_shader_includes = files(
   vk_shader_dir / 'icc_lut.frag',
+  vk_shader_dir / 'output_tf.frag',
   vk_shader_dir / 'corner_shape.glsl',
   vk_shader_dir / 'corner_alpha.frag',
   vk_shader_dir / 'gradient.frag',
@@ -323,6 +324,7 @@ if build_tests
     'sdr-composition-selection',
     'sdr-composition-10bit-selection',
     'sdr-composition-alpha-copy',
+    'direct-output-xform',
   ]
     test(
       'color-' + case_name,

@@ -32,6 +32,10 @@ struct fx_render_pass {
   // A composed output swapchain buffer, rather than an internal or capture target.
   bool output_target;
   bool has_color_transform;
+  // Color-transformed pass targeting output_buffer directly until an operation
+  // requires linear-light blending or offscreen composition.
+  bool direct_output_xform;
+  bool direct_output_has_draws;
   // SDR blur samples this target.
   bool offscreen_composition;
   struct wlr_color_transform* color_transform;

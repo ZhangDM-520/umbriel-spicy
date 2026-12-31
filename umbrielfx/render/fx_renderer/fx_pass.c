@@ -270,8 +270,8 @@ static void pass_rect_options_get_box(
 ) {
   if (wlr_box_empty(&options->box)) {
     *box = (struct wlr_box){
-        .width = fb->buffer != NULL ? fb->buffer->width : fb->image.width,
-        .height = fb->buffer != NULL ? fb->buffer->height : fb->image.height,
+        .width = fx_framebuffer_width(fb),
+        .height = fx_framebuffer_height(fb),
     };
   } else {
     *box = options->box;
@@ -290,13 +290,9 @@ static bool vk_draw_quad(
     const pixman_region32_t* clip
 );
 
-static inline int fb_width(const struct fx_framebuffer* fb) {
-  return fb->buffer != NULL ? fb->buffer->width : fb->image.width;
-}
+static inline int fb_width(const struct fx_framebuffer* fb) { return fx_framebuffer_width(fb); }
 
-static inline int fb_height(const struct fx_framebuffer* fb) {
-  return fb->buffer != NULL ? fb->buffer->height : fb->image.height;
-}
+static inline int fb_height(const struct fx_framebuffer* fb) { return fx_framebuffer_height(fb); }
 
 static void mat3_affine_to_mat4(float out[16], const float m[9]) {
   memset(out, 0, sizeof(float) * 16);
@@ -2090,8 +2086,156 @@ struct fx_render_pass* fx_get_render_pass(struct wlr_render_pass* render_pass) {
   return pass;
 }
 
+static bool mat3_invert_colmajor(float out[9], const float m[9]) {
+  float c00 = m[4] * m[8] - m[7] * m[5];
+  float c01 = m[7] * m[2] - m[1] * m[8];
+  float c02 = m[1] * m[5] - m[4] * m[2];
+  float det = m[0] * c00 + m[3] * c01 + m[6] * c02;
+  if (fabsf(det) < 1e-6F) {
+    return false;
+  }
+  float inv_det = 1.0F / det;
+  out[0] = c00 * inv_det;
+  out[1] = c01 * inv_det;
+  out[2] = c02 * inv_det;
+  out[3] = (m[6] * m[5] - m[3] * m[8]) * inv_det;
+  out[4] = (m[0] * m[8] - m[6] * m[2]) * inv_det;
+  out[5] = (m[3] * m[2] - m[0] * m[5]) * inv_det;
+  out[6] = (m[3] * m[7] - m[6] * m[4]) * inv_det;
+  out[7] = (m[6] * m[1] - m[0] * m[7]) * inv_det;
+  out[8] = (m[0] * m[4] - m[3] * m[1]) * inv_det;
+  return true;
+}
+
+static bool blend_buffer_needs_full_damage(
+    const struct fx_offscreen_buffers* output_buffers, const struct fx_framebuffer* blend_buffer,
+    int width, int height, enum wlr_color_transfer_function sdr_tf
+) {
+  return output_buffers != NULL
+      && (blend_buffer == NULL
+          || fx_framebuffer_width(blend_buffer) != width
+          || fx_framebuffer_height(blend_buffer) != height
+          || blend_buffer->drm_format != DRM_FORMAT_ABGR16161616F
+          || !output_buffers->blend_valid
+          || output_buffers->blend_sdr_tf != sdr_tf);
+}
+
+static struct fx_framebuffer* fx_pass_acquire_blend_buffer(
+    struct fx_framebuffer* output, struct fx_offscreen_buffers* output_buffers,
+    enum wlr_color_transfer_function sdr_tf, bool* out_needs_full_damage
+) {
+  struct fx_renderer* renderer = output->renderer;
+  struct wlr_allocator* allocator = output_buffers != NULL ? output_buffers->allocator : renderer->allocator;
+  struct wlr_buffer* wlr_buffer = output->buffer;
+  struct fx_framebuffer** blend_buffer =
+      output_buffers != NULL ? &output_buffers->blend_buffer : &output->blend_buffer;
+  const bool needs_full_damage =
+      blend_buffer_needs_full_damage(output_buffers, *blend_buffer, wlr_buffer->width, wlr_buffer->height, sdr_tf);
+  bool failed = false;
+  fx_framebuffer_get_or_create_custom(
+      renderer, allocator, wlr_buffer->width, wlr_buffer->height, DRM_FORMAT_ABGR16161616F, blend_buffer, &failed
+  );
+  if (failed || *blend_buffer == NULL || (*blend_buffer)->image.view == VK_NULL_HANDLE) {
+    if (output_buffers != NULL) {
+      output_buffers->blend_valid = false;
+    }
+    return NULL;
+  }
+  if (output_buffers != NULL) {
+    if (needs_full_damage) {
+      output_buffers->blend_valid = false;
+      output_buffers->sdr_capture_generation = 0;
+    }
+    output_buffers->blend_sdr_tf = sdr_tf;
+  } else {
+    (*blend_buffer)->blend_parent = output;
+  }
+  if (out_needs_full_damage != NULL) {
+    *out_needs_full_damage = needs_full_damage;
+  }
+  return *blend_buffer;
+}
+
+static bool fx_pass_promote_to_blend_buffer(struct fx_render_pass* pass) {
+  if (!pass->direct_output_xform) {
+    return true;
+  }
+  struct fx_framebuffer* output = pass->output_buffer;
+  struct fx_offscreen_buffers* output_buffers = pass->output_buffers;
+  bool needs_full_damage = false;
+  struct fx_framebuffer* blend_fb =
+      fx_pass_acquire_blend_buffer(output, output_buffers, pass->sdr_tf, &needs_full_damage);
+  if (blend_fb == NULL) {
+    pass->vk_state->failed = true;
+    return false;
+  }
+  if (output_buffers != NULL) {
+    pass->needs_full_damage = needs_full_damage;
+  }
+
+  pass->direct_output_xform = false;
+  pass->buffer = blend_fb;
+
+  if (pass->direct_output_has_draws) {
+    pixman_region32_t full_region;
+    const pixman_region32_t* copy_region = &pass->updated_region;
+    if (needs_full_damage) {
+      pixman_region32_init_rect(&full_region, 0, 0, fx_framebuffer_width(output), fx_framebuffer_height(output));
+      copy_region = &full_region;
+    }
+    if (pixman_region32_not_empty(copy_region)) {
+      float inv_matrix[9];
+      if (mat3_invert_colmajor(inv_matrix, pass->output_matrix)) {
+        const struct wlr_box box = {
+            .width = fx_framebuffer_width(output),
+            .height = fx_framebuffer_height(output),
+        };
+        const struct wlr_fbox src_box = {
+            .width = 1.0,
+            .height = 1.0,
+        };
+        struct vk_vert_ubo vert = {0};
+        float proj[9];
+        matrix_projection(proj, box.width, box.height, WL_OUTPUT_TRANSFORM_FLIPPED_180);
+        make_proj_mat4(vert.proj, proj, &box);
+        make_tex_mat4(vert.tex_proj, WL_OUTPUT_TRANSFORM_NORMAL, &src_box);
+
+        struct vk_tex_frag_ubo frag = {0};
+        mat3_colmajor_to_mat4(frag.primaries_matrix, inv_matrix);
+        frag.alpha = 1.0F;
+        frag.source_tf = (int32_t)(pass->output_tf != 0 ? pass->output_tf : WLR_COLOR_TRANSFER_FUNCTION_EXT_LINEAR);
+        frag.source_tf_power = 1.0F;
+        frag.lum_multiplier = 1.0F;
+        frag.source_luminances[0] = 0.01F;
+        frag.source_luminances[1] = 100.0F;
+        frag.target_tf = WLR_COLOR_TRANSFER_FUNCTION_EXT_LINEAR;
+
+        struct fx_vk_sampler_binding samplers[FX_VK_MAX_SAMPLERS] = {
+            [0] = {.image = &output->image, .nearest = true},
+        };
+        enum fx_vk_shader_id shader_id = fx_vk_tex_shader_id(1, false, false);
+        if (!vk_draw_quad(
+                pass, &blend_fb->image, shader_id, FX_VK_BLEND_NONE, &vert, &frag, sizeof(frag), samplers, &box,
+                copy_region
+            )) {
+          if (needs_full_damage) {
+            pixman_region32_fini(&full_region);
+          }
+          pass->vk_state->failed = true;
+          return false;
+        }
+      }
+    }
+    if (needs_full_damage) {
+      pixman_region32_fini(&full_region);
+    }
+  }
+  pass->direct_output_has_draws = false;
+  return true;
+}
+
 static bool render_pass_apply_output_transform(struct fx_render_pass* pass) {
-  if (pass->buffer == pass->output_buffer || !pixman_region32_not_empty(&pass->updated_region)) {
+  if (pass->buffer == pass->output_buffer || pass->direct_output_xform || !pixman_region32_not_empty(&pass->updated_region)) {
     return true;
   }
 
@@ -2146,7 +2290,7 @@ static bool render_pass_submit(struct wlr_render_pass* wlr_pass) {
   if (pass->vk_state->failed || (pass->require_animation_success && pass->animation_failed)) {
     goto out;
   }
-  if (pass->output_buffers != NULL && pass->needs_full_damage) {
+  if (pass->output_buffers != NULL && pass->needs_full_damage && !pass->direct_output_xform) {
     const pixman_box32_t output_box = {
         .x1 = 0,
         .y1 = 0,
@@ -2304,6 +2448,13 @@ out:
   }
   if (pass->output_buffers != NULL && pass->offscreen_composition) {
     pass->output_buffers->sdr_composition_valid = ok;
+  } else if (pass->output_buffers != NULL && pass->direct_output_xform) {
+    if (!ok || pixman_region32_not_empty(&pass->updated_region)) {
+      pass->output_buffers->blend_valid = false;
+      pass->output_buffer->output_generation = 0;
+    } else if (pass->output_buffers->blend_valid) {
+      pass->output_buffer->output_generation = pass->output_buffers->blend_generation;
+    }
   } else if (pass->output_buffers != NULL) {
     if (ok) {
       pass->output_buffers->blend_valid = true;
@@ -2392,6 +2543,10 @@ static void make_tex_matrix(float tex_matrix[9], enum wl_output_transform trans,
 }
 
 static bool push_capture(struct fx_render_pass* pass, const struct wlr_box* box, bool group) {
+  if (!fx_pass_promote_to_blend_buffer(pass)) {
+    pass->animation_failed = true;
+    return false;
+  }
   if (pass->fx_offscreen_buffers == NULL
       || pass->animation_depth == FX_ANIMATION_DEPTH
       || (group && pass->group_depth != 0)
@@ -3044,6 +3199,9 @@ void fx_render_pass_add_effect_light(
     struct fx_render_pass* pass, struct fx_effect_light_cache* cache, const struct fx_effect_light* light,
     const struct wlr_box* box, const pixman_region32_t* clip
 ) {
+  if (!fx_pass_promote_to_blend_buffer(pass)) {
+    return;
+  }
   struct fx_renderer* renderer = pass->buffer->renderer;
   if (cache == NULL || !cache->valid || cache->renderer != renderer) {
     return;
@@ -4099,6 +4257,36 @@ void fx_render_pass_add_texture(struct fx_render_pass* pass, const struct fx_ren
   const struct wlr_box clipped_region_box = fx_options->clipped_region.area;
   struct fx_corner_fradii clipped_region_corners = fx_options->clipped_region.corners;
   apply_clip_region(&clip_region, &clipped_region_box, &clipped_region_corners, fx_options->clipped_region.inside);
+
+  const float lum_multiplier = options->luminance_multiplier != NULL ? *options->luminance_multiplier : 1.0F;
+  enum wlr_color_transfer_function source_tf = options->transfer_function;
+  if (source_tf == 0) {
+    source_tf = pass->sdr_tf;
+  }
+  const bool output_is_fp16 = pass->output_buffer->drm_format == DRM_FORMAT_ABGR16161616F
+      || pass->output_buffer->drm_format == DRM_FORMAT_XBGR16161616F;
+  const bool unorm_sdr_safe =
+      output_is_fp16 || (source_tf != WLR_COLOR_TRANSFER_FUNCTION_EXT_LINEAR && lum_multiplier <= 1.0F);
+  const bool direct_opaque = pass->direct_output_xform
+      && pass->animation_depth == 0
+      && pass->group_depth == 0
+      && pass->isolation_depth == 0
+      && !pass->suppress_updated
+      && !pass->output_buffer->capture_sdr
+      && blend == FX_VK_BLEND_NONE
+      && alpha >= 1.0F
+      && !use_effects
+      && fx_options->region_mask == NULL
+      && fx_options->discard_transparent <= 0.0F
+      && (!texture->has_alpha || pass->output_buffer->image.has_alpha)
+      && unorm_sdr_safe;
+  if (pass->direct_output_xform && !direct_opaque) {
+    if (!fx_pass_promote_to_blend_buffer(pass)) {
+      pixman_region32_fini(&clip_region);
+      TRACY_BOTH_ZONES_END;
+      return;
+    }
+  }
   render_pass_mark_updated(pass, &dst_box, &clip_region);
 
   const bool source_power = fx_options->transfer_function_power > 0.0F;
@@ -4115,13 +4303,8 @@ void fx_render_pass_add_texture(struct fx_render_pass* pass, const struct fx_ren
 
   struct wlr_color_primaries primaries_srgb;
   wlr_color_primaries_from_named(&primaries_srgb, WLR_COLOR_NAMED_PRIMARIES_SRGB);
-  const float lum_multiplier = options->luminance_multiplier != NULL ? *options->luminance_multiplier : 1.0F;
   const bool primaries_passthrough =
       options->primaries == NULL || color_primaries_equal(options->primaries, &primaries_srgb);
-  enum wlr_color_transfer_function source_tf = options->transfer_function;
-  if (source_tf == 0) {
-    source_tf = pass->sdr_tf;
-  }
   const enum wlr_color_transfer_function target_tf =
       pass->has_color_transform ? WLR_COLOR_TRANSFER_FUNCTION_EXT_LINEAR : pass->sdr_tf;
   const bool color_passthrough = source_tf == target_tf
@@ -4207,6 +4390,12 @@ void fx_render_pass_add_texture(struct fx_render_pass* pass, const struct fx_ren
       [1] = {.image = source_lut != NULL ? &source_lut->image : NULL, .nearest = !source_icc},
   };
   fill_region_mask_ubo(fx_options, frag.region_mask_matrix, &frag.has_region_mask, &samplers[2]);
+  if (direct_opaque) {
+    mat3_colmajor_to_mat4(frag.output_matrix, pass->output_matrix);
+    frag.output_inverse_eotf = (int32_t)pass->output_tf;
+    frag.apply_output_xform = 1;
+    pass->direct_output_has_draws = true;
+  }
 
   vk_draw_quad(
       pass, &pass->buffer->image, shader_id, blend, &vert, &frag, sizeof(frag), samplers, &dst_box, &clip_region
@@ -4321,6 +4510,12 @@ static struct fx_framebuffer* animation_backdrop(
 
 void fx_render_pass_add_rect(struct fx_render_pass* pass, const struct fx_render_rect_options* fx_options) {
   const struct wlr_render_rect_options* options = &fx_options->base;
+  if (options->clip != NULL && !pixman_region32_not_empty(options->clip)) {
+    return;
+  }
+  if (!fx_pass_promote_to_blend_buffer(pass)) {
+    return;
+  }
   struct fx_renderer* renderer = pass->buffer->renderer;
 
   const struct wlr_render_color converted_color = pass_color(pass, &options->color);
@@ -4393,6 +4588,12 @@ void fx_render_pass_add_rect(struct fx_render_pass* pass, const struct fx_render
 
 void fx_render_pass_add_rect_grad(struct fx_render_pass* pass, const struct fx_render_rect_grad_options* fx_options) {
   const struct wlr_render_rect_options* options = &fx_options->base;
+  if (options->clip != NULL && !pixman_region32_not_empty(options->clip)) {
+    return;
+  }
+  if (!fx_pass_promote_to_blend_buffer(pass)) {
+    return;
+  }
 
   struct wlr_box box;
   pass_rect_options_get_box(options, pass->buffer, &box);
@@ -4439,6 +4640,12 @@ void fx_render_pass_add_rounded_rect(
     struct fx_render_pass* pass, const struct fx_render_rounded_rect_options* fx_options
 ) {
   const struct wlr_render_rect_options* options = &fx_options->base;
+  if (options->clip != NULL && !pixman_region32_not_empty(options->clip)) {
+    return;
+  }
+  if (!fx_pass_promote_to_blend_buffer(pass)) {
+    return;
+  }
   struct fx_renderer* renderer = pass->buffer->renderer;
 
   const struct wlr_render_color converted_color = pass_color(pass, &options->color);
@@ -4489,6 +4696,12 @@ void fx_render_pass_add_rounded_rect(
 }
 
 void fx_render_pass_add_border(struct fx_render_pass* pass, const struct fx_render_border_options* options) {
+  if (options->clip != NULL && !pixman_region32_not_empty(options->clip)) {
+    return;
+  }
+  if (!fx_pass_promote_to_blend_buffer(pass)) {
+    return;
+  }
   struct fx_renderer* renderer = pass->buffer->renderer;
   const struct wlr_render_color inner_color = pass_color(pass, &options->inner_color);
   const struct wlr_render_color outer_color = pass_color(pass, &options->outer_color);
@@ -4562,6 +4775,12 @@ void fx_render_pass_add_rounded_rect_grad(
     struct fx_render_pass* pass, const struct fx_render_rounded_rect_grad_options* fx_options
 ) {
   const struct wlr_render_rect_options* options = &fx_options->base;
+  if (options->clip != NULL && !pixman_region32_not_empty(options->clip)) {
+    return;
+  }
+  if (!fx_pass_promote_to_blend_buffer(pass)) {
+    return;
+  }
   struct fx_renderer* renderer = pass->buffer->renderer;
 
   struct wlr_box box;
@@ -4618,6 +4837,12 @@ void fx_render_pass_add_rounded_rect_grad(
 }
 
 void fx_render_pass_add_box_shadow(struct fx_render_pass* pass, const struct fx_render_box_shadow_options* options) {
+  if (options->clip != NULL && !pixman_region32_not_empty(options->clip)) {
+    return;
+  }
+  if (!fx_pass_promote_to_blend_buffer(pass)) {
+    return;
+  }
   struct fx_renderer* renderer = pass->buffer->renderer;
 
   struct wlr_box box = options->box;
@@ -5452,6 +5677,9 @@ static void render_blur_composite(
 }
 
 void fx_render_pass_add_blur(struct fx_render_pass* pass, struct fx_render_blur_pass_options* fx_options) {
+  if (!fx_pass_promote_to_blend_buffer(pass)) {
+    return;
+  }
   if (fx_options->shell != NULL && fx_options->blur_strength <= 0.0f) {
     render_shell_fill(pass, fx_options);
     return;
@@ -5784,6 +6012,9 @@ bool fx_render_pass_has_usable_optimized_blur(
 }
 
 bool fx_render_pass_add_optimized_blur(struct fx_render_pass* pass, struct fx_render_blur_pass_options* fx_options) {
+  if (!fx_pass_promote_to_blend_buffer(pass)) {
+    return false;
+  }
   if (!optimized_blur_target_aligned(pass)) {
     return false;
   }
@@ -5898,6 +6129,18 @@ bool fx_render_pass_read_to_buffer(
   if (!_region || !pixman_region32_not_empty(_region)) {
     return true;
   }
+  if (pass->direct_output_xform) {
+    struct fx_framebuffer* old_buffer = pass->buffer;
+    if (!fx_pass_promote_to_blend_buffer(pass)) {
+      return false;
+    }
+    if (dst_buffer == old_buffer) {
+      dst_buffer = pass->buffer;
+    }
+    if (src_buffer == old_buffer) {
+      src_buffer = pass->buffer;
+    }
+  }
   bool copied = false;
   TRACY_BOTH_ZONES_START(pass->buffer->renderer);
 
@@ -5980,6 +6223,9 @@ done:
 }
 
 bool fx_render_pass_save_effect_capture(struct fx_render_pass* pass) {
+  if (!fx_pass_promote_to_blend_buffer(pass)) {
+    return false;
+  }
   struct fx_framebuffer* output = pass->output_buffer;
   struct fx_renderer* renderer = output->renderer;
   struct fx_framebuffer** capture = &output->effect_capture_buffer;
@@ -6090,39 +6336,6 @@ struct fx_render_pass* fx_begin_buffer_pass(
     if (state.tf == WLR_COLOR_TRANSFER_FUNCTION_ST2084_PQ) {
       sdr_tf = pq_sdr_transfer;
     }
-    struct wlr_allocator* allocator = output_buffers != NULL ? output_buffers->allocator : renderer->allocator;
-
-    struct fx_framebuffer** blend_buffer =
-        output_buffers != NULL ? &output_buffers->blend_buffer : &buffer->blend_buffer;
-    const bool needs_full_damage = output_buffers != NULL
-        && (*blend_buffer == NULL
-            || fb_width(*blend_buffer) != wlr_buffer->width
-            || fb_height(*blend_buffer) != wlr_buffer->height
-            || (*blend_buffer)->drm_format != DRM_FORMAT_ABGR16161616F
-            || !output_buffers->blend_valid
-            || output_buffers->blend_sdr_tf != sdr_tf);
-    bool failed = false;
-    fx_framebuffer_get_or_create_custom(
-        renderer, allocator, wlr_buffer->width, wlr_buffer->height, DRM_FORMAT_ABGR16161616F, blend_buffer, &failed
-    );
-    if (failed || *blend_buffer == NULL) {
-      if (output_buffers != NULL) {
-        output_buffers->blend_valid = false;
-      }
-      free(pass);
-      return NULL;
-    }
-    if (output_buffers != NULL) {
-      if (needs_full_damage) {
-        output_buffers->blend_valid = false;
-        output_buffers->sdr_capture_generation = 0;
-      }
-      output_buffers->blend_sdr_tf = sdr_tf;
-      pass->needs_full_damage = needs_full_damage;
-    } else {
-      (*blend_buffer)->blend_parent = buffer;
-    }
-    target = *blend_buffer;
     memcpy(pass->output_matrix, state.matrix, sizeof(pass->output_matrix));
     pass->output_tf = state.tf;
     if (state.icc != NULL) {
@@ -6142,6 +6355,34 @@ struct fx_render_pass* fx_begin_buffer_pass(
       }
       pass->output_lut = &lut->image;
       pass->output_lut_dim = lut->dim;
+    }
+
+    float inv_check[9];
+    const bool direct_eligible = !offscreen_composition
+        && pass->output_lut == NULL
+        && pass->output_icc_lut == NULL
+        && (state.tf == WLR_COLOR_TRANSFER_FUNCTION_EXT_LINEAR
+            || state.tf == WLR_COLOR_TRANSFER_FUNCTION_SRGB
+            || state.tf == WLR_COLOR_TRANSFER_FUNCTION_ST2084_PQ
+            || state.tf == WLR_COLOR_TRANSFER_FUNCTION_GAMMA22
+            || state.tf == WLR_COLOR_TRANSFER_FUNCTION_BT1886)
+        && mat3_invert_colmajor(inv_check, state.matrix);
+    if (direct_eligible) {
+      target = buffer;
+      pass->direct_output_xform = true;
+      pass->direct_output_has_draws = false;
+      pass->needs_full_damage = false;
+    } else {
+      bool needs_full_damage = false;
+      struct fx_framebuffer* blend_fb = fx_pass_acquire_blend_buffer(buffer, output_buffers, sdr_tf, &needs_full_damage);
+      if (blend_fb == NULL) {
+        free(pass);
+        return NULL;
+      }
+      if (output_buffers != NULL) {
+        pass->needs_full_damage = needs_full_damage;
+      }
+      target = blend_fb;
     }
   } else if (offscreen_composition) {
     if (output_buffers == NULL) {

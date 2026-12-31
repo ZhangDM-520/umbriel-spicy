@@ -52,6 +52,11 @@ layout(set = 0, binding = 1, std140) uniform FragUBO {
   int _pad0;
   int _pad1;
   int _pad2;
+  mat4 output_matrix;
+  int output_inverse_eotf;
+  int apply_output_xform;
+  int _pad3;
+  int _pad4;
 };
 
 layout(set = 0, binding = 2) uniform sampler2D tex;
@@ -143,6 +148,8 @@ float sample_source_lut(float value, float row) {
 
 vec3 linear_color_to_gamma22(vec3 color) { return pow(max(color, vec3(0.0)), vec3(1.0 / 2.2)); }
 
+#include "output_tf.frag"
+
 vec3 hdr_to_sdr(vec3 color) {
   // Retain shadows and midtones, then roll highlights toward SDR peak with a
   // continuous Reinhard shoulder. Scaling the triplet retains channel ratios
@@ -221,6 +228,11 @@ void main() {
   if (has_region_mask != 0) {
     vec2 mask_uv = (vec3(gl_FragCoord.xy, 1.0) * mat3(region_mask_matrix)).xy;
     out_color *= texture(region_mask, mask_uv).a;
+  }
+  if (apply_output_xform != 0) {
+    float out_alpha = out_color.a;
+    vec3 out_rgb = out_alpha == 0.0 ? vec3(0.0) : out_color.rgb / out_alpha;
+    out_color = vec4(apply_output_transform(out_rgb, mat3(output_matrix), output_inverse_eotf) * out_alpha, out_alpha);
   }
   if (out_color.a < discard_transparent) {
     discard;

@@ -250,8 +250,12 @@ struct vk_tex_frag_ubo {
   float region_mask_matrix[16];
   int32_t has_region_mask;
   int32_t _pad0[3];
+  float output_matrix[16];
+  int32_t output_inverse_eotf;
+  int32_t apply_output_xform;
+  int32_t _pad1[2];
 };
 _Static_assert(offsetof(struct vk_tex_frag_ubo, sample_bounds) == 64, "vk_tex_frag_ubo sample_bounds offset mismatch");
-_Static_assert(sizeof(struct vk_tex_frag_ubo) == 272, "vk_tex_frag_ubo size mismatch");
+_Static_assert(sizeof(struct vk_tex_frag_ubo) == 352, "vk_tex_frag_ubo size mismatch");
 
 #endif
