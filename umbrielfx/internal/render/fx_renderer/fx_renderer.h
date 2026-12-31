@@ -19,6 +19,7 @@
 
 struct fx_framebuffer;
 struct fx_effect_shader;
+struct fx_vk_pass_state;
 struct wlr_allocator;
 
 void fx_renderer_set_allocator(struct wlr_renderer* renderer, struct wlr_allocator* allocator);
@@ -147,6 +148,29 @@ void fx_lut_texture_destroy(struct fx_lut_texture* lut);
 /// fx_renderer
 ///
 
+#define FX_VK_SYNC_FD_SEM_POOL_CAP 8
+
+struct fx_vk_frame_slot {
+  VkCommandPool cmd_pool;
+  VkCommandBuffer cmd;
+  VkFence fence;
+  VkDescriptorPool desc_pool;
+  struct fx_vk_ubo_ring ubo_ring;
+  VkSemaphore* retire_sems;
+  size_t retire_sem_count;
+  size_t retire_sem_cap;
+  VkSemaphore* retire_sync_fd_sems;
+  size_t retire_sync_fd_sem_count;
+  size_t retire_sync_fd_sem_cap;
+  struct fx_vk_image* retire_images;
+  size_t retire_image_count;
+  size_t retire_image_cap;
+  struct fx_effect_shader** shaders;
+  size_t shader_count;
+  size_t shader_cap;
+  bool in_flight;
+};
+
 struct fx_renderer {
   struct wlr_renderer wlr_renderer;
 
@@ -157,7 +181,14 @@ struct fx_renderer {
   enum fx_corner_shape corner_shape;
 
   struct fx_vk_shaders shaders;
-  struct fx_vk_ubo_ring ubo_ring;
+  struct fx_vk_ubo_ring ubo_ring; // for nested passes
+  struct fx_vk_frame_slot frames[FX_VK_MAX_FRAMES_IN_FLIGHT];
+  uint64_t frame_idx;
+  struct fx_vk_frame_slot* active_slot;
+  struct fx_vk_frame_slot* last_submitted_slot;
+  struct fx_vk_pass_state* active_pass_state;
+  VkSemaphore sync_fd_sem_pool[FX_VK_SYNC_FD_SEM_POOL_CAP];
+  size_t sync_fd_sem_pool_len;
   struct fx_vk_image dummy_tex; // 1x1 white fallback for unused sampler bindings
 
   bool animation_shadow_attempted;
@@ -178,5 +209,14 @@ struct fx_renderer {
   struct wl_list lut_textures;      // fx_lut_texture.link
   TRACY_FN(struct tracy_data* tracy_data;)
 };
+
+bool fx_renderer_frame_slot_wait_and_reset(struct fx_renderer* renderer, struct fx_vk_frame_slot* slot);
+bool fx_renderer_wait_timeline(struct fx_renderer* renderer, uint64_t value);
+void fx_renderer_wait_all_slots(struct fx_renderer* renderer);
+VkSemaphore fx_renderer_acquire_sync_fd_semaphore(struct fx_renderer* renderer);
+void fx_renderer_retire_sync_fd_semaphore(struct fx_renderer* renderer, struct fx_vk_frame_slot* slot, VkSemaphore sem);
+void fx_renderer_retire_semaphore(struct fx_renderer* renderer, struct fx_vk_frame_slot* slot, VkSemaphore sem);
+void fx_renderer_retire_image(struct fx_renderer* renderer, struct fx_vk_frame_slot* slot, struct fx_vk_image* img);
+void fx_pass_untrack_image(struct fx_renderer* renderer, const struct fx_vk_image* img);
 
 #endif

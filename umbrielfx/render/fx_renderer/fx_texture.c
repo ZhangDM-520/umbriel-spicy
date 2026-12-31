@@ -1,5 +1,4 @@
 #include "render/fx_renderer/fx_renderer.h"
-
 #include "render/pass.h"
 #include "umbrielfx/render/fx_renderer/fx_offscreen_buffers.h"
 #include "umbrielfx/render/fx_renderer/fx_renderer.h"
@@ -54,20 +53,22 @@ static bool fx_texture_update_from_buffer(
 
   int rects_len = 0;
   pixman_box32_t* rects = pixman_region32_rectangles(damage, &rects_len);
-  bool ok = true;
-  for (int i = 0; i < rects_len; i++) {
-    pixman_box32_t rect = rects[i];
-    int width = rect.x2 - rect.x1;
-    int height = rect.y2 - rect.y1;
-    if (width <= 0 || height <= 0) {
-      continue;
-    }
-    const uint8_t* src = (const uint8_t*)data + (size_t)rect.y1 * stride + (size_t)rect.x1 * fmt->bytes_per_pixel;
-    if (!fx_vk_image_upload_shm(&texture->image, src, (uint32_t)stride, rect.x1, rect.y1, width, height)) {
-      ok = false;
-      break;
-    }
+  if (rects_len <= 0) {
+    wlr_buffer_end_data_ptr_access(buffer);
+    return true;
   }
+
+  uint64_t wait_val = texture->image.last_read_timeline > texture->image.last_write_timeline
+      ? texture->image.last_read_timeline
+      : texture->image.last_write_timeline;
+  if (!fx_renderer_wait_timeline(texture->fx_renderer, wait_val)) {
+    wlr_buffer_end_data_ptr_access(buffer);
+    return false;
+  }
+
+  bool ok = fx_vk_image_upload_shm_regions(
+      texture->fx_renderer->vk, &texture->image, data, (uint32_t)stride, fmt->bytes_per_pixel, rects, rects_len
+  );
 
   wlr_buffer_end_data_ptr_access(buffer);
   return ok;
@@ -80,7 +81,7 @@ void fx_texture_destroy(struct fx_texture* texture) {
       wlr_buffer_unlock(texture->locked_buffer);
     }
   } else if (texture->owns_image) {
-    fx_vk_image_destroy(&texture->image);
+    fx_renderer_retire_image(texture->fx_renderer, NULL, &texture->image);
   }
   free(texture);
 }
@@ -176,12 +177,13 @@ static bool read_pixels_with_blit(
 
   bool was_foreign = img->foreign_owned;
   VkImageLayout prev_layout = img->layout;
+  VkPipelineStageFlags2 prev_stage = img->last_stage;
+  VkAccessFlags2 prev_access = img->last_access;
   fx_vk_image_transition(
-      img, cmd, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-      VK_ACCESS_2_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT
+      img, cmd, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, prev_stage, prev_access, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT
   );
   fx_vk_image_transition(
-      &tmp, cmd, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0,
+      &tmp, cmd, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_2_NONE, VK_ACCESS_2_NONE,
       VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT
   );
 
@@ -201,13 +203,15 @@ static bool read_pixels_with_blit(
   } else if (prev_layout != VK_IMAGE_LAYOUT_UNDEFINED) {
     fx_vk_image_transition(
         img, cmd, prev_layout, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT,
-        VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT
+        prev_stage, prev_access
     );
   }
 
   bool ok = fx_vk_end_oneshot(img->vk, cmd);
   if (!ok) {
     img->layout = prev_layout;
+    img->last_stage = prev_stage;
+    img->last_access = prev_access;
     img->foreign_owned = was_foreign;
   } else {
     ok = fx_vk_image_readback(&tmp, dst, stride, 0, 0, src->width, src->height);
@@ -277,6 +281,9 @@ fx_texture_read_pixels(struct wlr_texture* wlr_texture, const struct wlr_texture
 
   uint8_t* dst = options->data;
   dst += (size_t)options->dst_y * options->stride + (size_t)options->dst_x * format->bytes_per_pixel;
+  if (!fx_renderer_wait_timeline(texture->fx_renderer, img->last_write_timeline)) {
+    return false;
+  }
   bool ok = false;
   if (target_fmt == img->drm_format) {
     ok = wait_for_readback_source(texture, img)

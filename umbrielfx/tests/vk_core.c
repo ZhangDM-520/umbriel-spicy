@@ -140,7 +140,50 @@ int main(void) {
   }
   fx_vk_ubo_ring_destroy(&ring);
 
+  // 5. Test hardware & capability detector (1.3/1.4 + UMBRIELFX_VK_FORCE_1_3 fallback)
+  if (vk->caps.loader_api_version < VK_API_VERSION_1_3 || vk->caps.effective_api_version < VK_API_VERSION_1_3
+      || vk->caps.vendor_id == 0 || vk->caps.driver_name[0] == '\0') {
+    fprintf(
+        stderr,
+        "FAIL: caps probe invalid (loader=0x%x effective=0x%x vendor=0x%x driver=%s)\n",
+        vk->caps.loader_api_version,
+        vk->caps.effective_api_version,
+        vk->caps.vendor_id,
+        vk->caps.driver_name
+    );
+    fx_vk_device_destroy(vk);
+    return 1;
+  }
   fx_vk_device_destroy(vk);
-  printf("PASS: vk_core (device, 2D upload/readback, 3D LUT, shaderc+pipeline, UBO ring)\n");
+
+  const char* prev_force = getenv("UMBRIELFX_VK_FORCE_1_3");
+  char* saved_force = prev_force ? strdup(prev_force) : NULL;
+  setenv("UMBRIELFX_VK_FORCE_1_3", "1", 1);
+  struct fx_vk_device* vk13 = fx_vk_device_create(-1, false);
+  if (saved_force) {
+    setenv("UMBRIELFX_VK_FORCE_1_3", saved_force, 1);
+    free(saved_force);
+  } else {
+    unsetenv("UMBRIELFX_VK_FORCE_1_3");
+  }
+  if (!vk13) {
+    fprintf(stderr, "FAIL: fx_vk_device_create with UMBRIELFX_VK_FORCE_1_3=1\n");
+    return 1;
+  }
+  if (!vk13->caps.force_1_3 || vk13->caps.effective_api_version != VK_API_VERSION_1_3 || vk13->caps.has_vk_1_4
+      || vk13->caps.has_host_image_copy || vk13->caps.has_extended_dynamic_state3 || vk13->caps.has_descriptor_buffer) {
+    fprintf(
+        stderr,
+        "FAIL: UMBRIELFX_VK_FORCE_1_3=1 did not clamp to 1.3 (force=%d eff=0x%x vk14=%d)\n",
+        vk13->caps.force_1_3,
+        vk13->caps.effective_api_version,
+        vk13->caps.has_vk_1_4
+    );
+    fx_vk_device_destroy(vk13);
+    return 1;
+  }
+  fx_vk_device_destroy(vk13);
+
+  printf("PASS: vk_core (device, 2D upload/readback, 3D LUT, shaderc+pipeline, UBO ring, caps)\n");
   return 0;
 }

@@ -10,6 +10,7 @@
 
 enum fx_vk_shader_id {
   FX_VK_SHADER_QUAD = 0,
+  FX_VK_SHADER_QUAD_INST,
   FX_VK_SHADER_QUAD_CLIP,
   FX_VK_SHADER_QUAD_ROUND,
   FX_VK_SHADER_BORDER,
@@ -41,7 +42,7 @@ struct fx_vk_pipeline_entry {
   enum fx_vk_shader_id shader_id;
   VkFormat format;
   enum fx_vk_blend_mode blend;
-  enum fx_vk_stencil_mode stencil;
+  bool no_color_write;
   VkFormat stencil_format;
   VkPipeline pipeline;
 };
@@ -49,6 +50,9 @@ struct fx_vk_pipeline_entry {
 struct fx_vk_shaders {
   struct fx_vk_device* vk;
   VkShaderModule vert;
+  VkShaderModule quad_inst_vert;
+  VkShaderModule blur_comp;
+  VkPipeline blur_comp_pipeline;
   VkShaderModule frags[FX_VK_SHADER_COUNT];
   struct fx_vk_pipeline_entry* cache;
   size_t cache_count;
@@ -59,13 +63,11 @@ bool fx_vk_shaders_init(struct fx_vk_shaders* shaders, struct fx_vk_device* vk);
 void fx_vk_shaders_destroy(struct fx_vk_shaders* shaders);
 
 VkPipeline fx_vk_shaders_get_pipeline(
-    struct fx_vk_shaders* shaders, enum fx_vk_shader_id id,
-    VkFormat color_format, enum fx_vk_blend_mode blend
+    struct fx_vk_shaders* shaders, enum fx_vk_shader_id id, VkFormat color_format, enum fx_vk_blend_mode blend
 );
 
 VkPipeline fx_vk_shaders_get_pipeline_stencil(
-    struct fx_vk_shaders* shaders, enum fx_vk_shader_id id,
-    VkFormat color_format, enum fx_vk_blend_mode blend,
+    struct fx_vk_shaders* shaders, enum fx_vk_shader_id id, VkFormat color_format, enum fx_vk_blend_mode blend,
     enum fx_vk_stencil_mode stencil, VkFormat stencil_format
 );
 

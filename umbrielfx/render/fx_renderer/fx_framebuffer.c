@@ -13,6 +13,14 @@
 #include <wlr/render/interface.h>
 #include <wlr/util/log.h>
 
+static VkImageUsageFlags custom_fb_usage(const struct fx_vk_device* vk, uint32_t drm_format) {
+  const struct fx_vk_format* fmt = fx_vk_format_from_drm(drm_format);
+  if (fmt != NULL && !fmt->force_opaque && fx_vk_format_supports_storage(vk, fmt->vk_format)) {
+    return FX_VK_FRAMEBUFFER_USAGE | VK_IMAGE_USAGE_STORAGE_BIT;
+  }
+  return FX_VK_FRAMEBUFFER_USAGE;
+}
+
 static void handle_buffer_destroy(struct wlr_addon* addon) {
   struct fx_framebuffer* buffer = wl_container_of(addon, buffer, addon);
   fx_framebuffer_destroy(buffer);
@@ -103,7 +111,9 @@ void fx_framebuffer_get_or_create_custom(
             fb->renderer = renderer;
             fb->drm_format = format;
             fb->owned = true;
-            if (fx_vk_image_create_2d(renderer->vk, width, height, format, FX_VK_FRAMEBUFFER_USAGE, &fb->image)) {
+            if (fx_vk_image_create_2d(
+                    renderer->vk, width, height, format, custom_fb_usage(renderer->vk, format), &fb->image
+                )) {
               wlr_addon_init(&fb->addon, &wlr_buffer->addons, renderer, &buffer_addon_impl);
               wl_list_insert(&renderer->buffers, &fb->link);
             } else {
@@ -134,7 +144,9 @@ void fx_framebuffer_get_or_create_custom(
     fb->renderer = renderer;
     fb->drm_format = format;
     fb->owned = true;
-    if (!fx_vk_image_create_2d(renderer->vk, width, height, format, FX_VK_FRAMEBUFFER_USAGE, &fb->image)) {
+    if (!fx_vk_image_create_2d(
+            renderer->vk, width, height, format, custom_fb_usage(renderer->vk, format), &fb->image
+        )) {
       wlr_log(WLR_ERROR, "Failed to create owned Vulkan 2D image for custom framebuffer");
       free(fb);
       *failed = true;
@@ -188,6 +200,8 @@ struct fx_framebuffer* fx_framebuffer_get_or_create(struct fx_renderer* renderer
       }
       buffer->external_only = true;
     }
+    struct fx_vk_image* imported = buffer->readback ? &buffer->readback_sample : &buffer->image;
+    imported->backing_buffer = wlr_buffer;
   } else {
     void* data = NULL;
     uint32_t format = DRM_FORMAT_INVALID;
@@ -294,9 +308,12 @@ bool fx_framebuffer_write_back(struct fx_framebuffer* buffer) {
     return false;
   }
 
-  bool ok = fx_vk_image_readback(
-      &buffer->image, data, (uint32_t)stride, 0, 0, buffer->buffer->width, buffer->buffer->height
-  );
+  if (!fx_renderer_wait_timeline(buffer->renderer, buffer->image.last_write_timeline)) {
+    wlr_buffer_end_data_ptr_access(buffer->buffer);
+    return false;
+  }
+  bool ok =
+      fx_vk_image_readback(&buffer->image, data, (uint32_t)stride, 0, 0, buffer->buffer->width, buffer->buffer->height);
   wlr_buffer_end_data_ptr_access(buffer->buffer);
   return ok;
 }
@@ -364,7 +381,7 @@ void fx_framebuffer_destroy(struct fx_framebuffer* fx_buffer) {
     wlr_addon_finish(&fx_buffer->addon);
   }
 
-  fx_vk_image_destroy(&fx_buffer->image);
-  fx_vk_image_destroy(&fx_buffer->readback_sample);
+  fx_renderer_retire_image(fx_buffer->renderer, NULL, &fx_buffer->image);
+  fx_renderer_retire_image(fx_buffer->renderer, NULL, &fx_buffer->readback_sample);
   free(fx_buffer);
 }

@@ -23,6 +23,8 @@ umbrielfx_sources = files(
   'render/fx_renderer/effect_shader.c',
   'render/fx_renderer/tracy.c',
   'render/fx_renderer/util.c',
+  'render/vk/vk_alloc.c',
+  'render/vk/vk_caps.c',
   'render/vk/vk_device.c',
   'render/vk/vk_image.c',
   'render/vk/vk_pipeline.c',
@@ -154,6 +156,8 @@ vk_shader_dir = 'render/fx_renderer/shaders'
 
 vk_spirv_specs = [
   ['vk_common_vert', 'common.vert', 'vert', []],
+  ['vk_quad_inst_vert', 'quad_inst.vert', 'vert', []],
+  ['vk_quad_inst_frag', 'quad_inst.frag', 'frag', []],
   ['vk_quad_frag', 'quad.frag', 'frag', ['-DEFFECTS=0']],
   ['vk_quad_clip_frag', 'quad.frag', 'frag', ['-DEFFECTS=1']],
   ['vk_quad_round_frag', 'quad_round.frag', 'frag', []],
@@ -163,6 +167,7 @@ vk_spirv_specs = [
   ['vk_output_frag', 'output.frag', 'frag', []],
   ['vk_box_shadow_frag', 'box_shadow.frag', 'frag', []],
   ['vk_blur1_frag', 'blur1.frag', 'frag', []],
+  ['vk_blur_compute_comp', 'blur_compute.comp', 'comp', []],
   ['vk_effect_light_frag', 'effect_light.frag', 'frag', []],
   ['vk_blur2_frag', 'blur2.frag', 'frag', ['-DHAS_EFFECTS=0', '-DCOMPOSITE=0', '-DCORNERS=0']],
   ['vk_blur2_effects_frag', 'blur2.frag', 'frag', ['-DHAS_EFFECTS=1', '-DCOMPOSITE=0', '-DCORNERS=0']],
@@ -440,6 +445,7 @@ if build_tests
     'in-place-shape',
     'corner-shape',
     'output-effects',
+    'shader-cache',
     'audio-spectrum',
   ]
     test('effects-' + case_name, umbrielfx_effects_test, args: case_name, suite: 'umbrielfx')

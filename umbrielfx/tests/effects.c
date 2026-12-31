@@ -11,7 +11,11 @@
 #include "umbrielfx/render/pass.h"
 #include "umbrielfx/types/scene_capture.h"
 
+#include <dirent.h>
 #include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
 #include <wlr/interfaces/wlr_ext_image_capture_source_v1.h>
 #include <wlr/util/log.h>
 #include <wlr/util/transform.h>
@@ -78,6 +82,14 @@ static bool render_animation(
   }
   struct fx_render_pass* fx_pass = fx_get_render_pass(pass);
   bool ok = check(fx_render_pass_init_offscreen_buffers(pass, fixture->output), "offscreen buffers");
+  // A transparent animation fragment preserves the destination.
+  wlr_render_pass_add_rect(
+      pass,
+      &(struct wlr_render_rect_options){
+          .box = {.width = TEST_WIDTH, .height = TEST_HEIGHT},
+          .blend_mode = WLR_RENDER_BLEND_MODE_NONE,
+      }
+  );
   ok &= check(fx_render_pass_begin_animation(fx_pass), "capture begins");
   const struct wlr_box box = {.x = 4, .y = 4, .width = 8, .height = 8};
   wlr_render_pass_add_rect(
@@ -255,7 +267,10 @@ static bool test_uniforms(struct fixture* fixture) {
       && check(pixel[1] > 250 && pixel[2] < 5, "umbriel_palette_at wraps into the palette");
   struct fx_animation_parameters none = {.progress = 1, .linear_progress = 1, .direction = 1};
   ok &= render_animation(fixture, palette, &none, 0, pixel)
-      && check(pixel[3] < 5, "without a palette the lookup is transparent black");
+      && check(
+            pixel[0] < 5 && pixel[1] < 5 && pixel[2] < 5 && pixel[3] < 5,
+            "without a palette the lookup is transparent black"
+      );
   fx_effect_shader_unref(palette);
 
   // A count above the program's active array size binds the active elements and is logged once per program and name.
@@ -6530,6 +6545,119 @@ static bool test_capture_scheduling(struct fixture* fixture) {
   return ok;
 }
 
+static unsigned count_efx_cache_files(const char* cache_dir, char* out_first_path, size_t out_size) {
+  char spirv_dir[512];
+  snprintf(spirv_dir, sizeof(spirv_dir), "%s/umbriel/spirv", cache_dir);
+  DIR* dir = opendir(spirv_dir);
+  if (dir == NULL) {
+    return 0;
+  }
+  unsigned count = 0;
+  struct dirent* ent;
+  while ((ent = readdir(dir)) != NULL) {
+    if (strncmp(ent->d_name, "efx-", 4) == 0) {
+      if (count == 0 && out_first_path != NULL && out_size > 0) {
+        snprintf(out_first_path, out_size, "%s/%s", spirv_dir, ent->d_name);
+      }
+      count++;
+    }
+  }
+  closedir(dir);
+  return count;
+}
+
+static bool test_shader_cache(struct fixture* fixture) {
+  char tmp_dir[] = "/tmp/umbriel-efx-cache-test-XXXXXX";
+  if (mkdtemp(tmp_dir) == NULL) {
+    return check(false, "mkdtemp failed");
+  }
+  const char* prev_xdg = getenv("XDG_CACHE_HOME");
+  char* saved_xdg = prev_xdg != NULL ? strdup(prev_xdg) : NULL;
+  const char* prev_nocache = getenv("UMBRIELFX_NO_PIPELINE_CACHE");
+  char* saved_nocache = prev_nocache != NULL ? strdup(prev_nocache) : NULL;
+  setenv("XDG_CACHE_HOME", tmp_dir, 1);
+  unsetenv("UMBRIELFX_NO_PIPELINE_CACHE");
+
+  static const char kMacroSrc3[] =
+      "#define WEIGHT_COUNT 3\n"
+      "uniform float weights[WEIGHT_COUNT];\n"
+      "vec4 window(vec2 uv) {\n"
+      "  return umbriel_sample_blurred(uv) * weights[0] + umbriel_sample_previous(uv) * sin(umbriel_time);\n"
+      "}\n";
+  static const char kMacroSrc4[] =
+      "#define WEIGHT_COUNT 4\n"
+      "uniform float weights[WEIGHT_COUNT];\n"
+      "vec4 window(vec2 uv) {\n"
+      "  return umbriel_sample_blurred(uv) * weights[0] + umbriel_sample_previous(uv) * sin(umbriel_time);\n"
+      "}\n";
+
+  bool ok = true;
+  // 1. Cold miss populates cache and preserves macro-expanded uniform metadata.
+  struct fx_effect_shader* s1 = fx_effect_shader_create(fixture->renderer, FX_EFFECT_WINDOW, kMacroSrc3, "cache-cold");
+  ok &= check(s1 != NULL, "cold miss compiles macro-expanded shader");
+  char first_path[512] = {0};
+  ok &= check(count_efx_cache_files(tmp_dir, first_path, sizeof(first_path)) == 1, "cold miss writes one cache file");
+  if (s1 != NULL) {
+    const struct fx_effect_uniform* u1 = fx_effect_shader_uniform(s1, "weights");
+    ok &= check(u1 != NULL && u1->type == FX_UNIFORM_FLOAT && u1->count == 3, "cold miss records weights[3]");
+    ok &= check(s1->uses_history && s1->uses_blur, "cold miss records history and blur flags");
+    ok &= check(fx_effect_shader_reads(s1, "umbriel_time"), "cold miss records umbriel_time");
+  }
+  fx_effect_shader_unref(s1);
+
+  // 2. Warm hit reuses the cached entry with identical metadata.
+  struct fx_effect_shader* s2 = fx_effect_shader_create(fixture->renderer, FX_EFFECT_WINDOW, kMacroSrc3, "cache-warm");
+  ok &= check(s2 != NULL, "warm hit loads cached shader");
+  ok &= check(count_efx_cache_files(tmp_dir, NULL, 0) == 1, "warm hit reuses existing cache file");
+  if (s2 != NULL) {
+    const struct fx_effect_uniform* u2 = fx_effect_shader_uniform(s2, "weights");
+    ok &= check(u2 != NULL && u2->type == FX_UNIFORM_FLOAT && u2->count == 3, "warm hit preserves weights[3]");
+    ok &= check(s2->uses_history && s2->uses_blur, "warm hit preserves history and blur flags");
+    ok &= check(fx_effect_shader_reads(s2, "umbriel_time"), "warm hit preserves umbriel_time");
+  }
+  fx_effect_shader_unref(s2);
+
+  // 3. Source edit invalidates cache key and updates macro-expanded uniform count.
+  struct fx_effect_shader* s3 = fx_effect_shader_create(fixture->renderer, FX_EFFECT_WINDOW, kMacroSrc4, "cache-edit");
+  ok &= check(s3 != NULL, "edited macro shader compiles");
+  ok &= check(count_efx_cache_files(tmp_dir, NULL, 0) == 2, "source edit creates a distinct cache file");
+  if (s3 != NULL) {
+    const struct fx_effect_uniform* u3 = fx_effect_shader_uniform(s3, "weights");
+    ok &= check(u3 != NULL && u3->type == FX_UNIFORM_FLOAT && u3->count == 4, "source edit updates weights[4]");
+  }
+  fx_effect_shader_unref(s3);
+
+  // 4. Malformed cache entry falls back cleanly to compilation.
+  if (first_path[0] != '\0') {
+    FILE* f = fopen(first_path, "wb");
+    if (f != NULL) {
+      const char garbage[] = "corrupt-cache";
+      fwrite(garbage, 1, sizeof(garbage), f);
+      fclose(f);
+    }
+    struct fx_effect_shader* s4 =
+        fx_effect_shader_create(fixture->renderer, FX_EFFECT_WINDOW, kMacroSrc3, "cache-corrupt");
+    ok &= check(s4 != NULL, "malformed cache entry falls back to compilation");
+    if (s4 != NULL) {
+      const struct fx_effect_uniform* u4 = fx_effect_shader_uniform(s4, "weights");
+      ok &= check(u4 != NULL && u4->count == 3, "fallback compile restores weights[3]");
+    }
+    fx_effect_shader_unref(s4);
+  }
+
+  if (saved_xdg != NULL) {
+    setenv("XDG_CACHE_HOME", saved_xdg, 1);
+    free(saved_xdg);
+  } else {
+    unsetenv("XDG_CACHE_HOME");
+  }
+  if (saved_nocache != NULL) {
+    setenv("UMBRIELFX_NO_PIPELINE_CACHE", saved_nocache, 1);
+    free(saved_nocache);
+  }
+  return ok;
+}
+
 int main(int argc, char* argv[]) {
   if (argc != 2) {
     fprintf(stderr, "usage: %s CASE\n", argv[0]);
@@ -6665,6 +6793,8 @@ int main(int argc, char* argv[]) {
   } else if (strcmp(argv[1], "output-effects") == 0) {
     ok = test_output_effects(&fixture);
     ok &= test_audio_inputs(&fixture);
+  } else if (strcmp(argv[1], "shader-cache") == 0) {
+    ok = test_shader_cache(&fixture);
   } else {
     fprintf(stderr, "unknown case: %s\n", argv[1]);
     ok = false;

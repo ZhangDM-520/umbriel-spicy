@@ -45,6 +45,18 @@
 #define FX_TRANSFER_FUNCTION_LUT 64
 #define FX_TRANSFER_FUNCTION_ICC_LUT 128
 
+#define FX_VK_QUAD_BATCH_CAP 64
+
+struct vk_quad_instance {
+  float proj[16];
+  float color[4];
+};
+
+struct fx_vk_external_sample {
+  struct fx_vk_image* image;
+  struct wlr_buffer* buffer;
+};
+
 struct fx_vk_pass_state {
   VkDescriptorSet* desc_sets;
   size_t desc_set_count;
@@ -52,14 +64,23 @@ struct fx_vk_pass_state {
   VkSemaphore* wait_sems;
   size_t wait_sem_count;
   size_t wait_sem_cap;
-  struct fx_vk_image** external_sampled;
+  struct fx_vk_external_sample* external_sampled;
   size_t external_sampled_count;
   size_t external_sampled_cap;
+  struct fx_vk_image** read_images;
+  size_t read_image_count;
+  size_t read_image_cap;
+  struct fx_vk_image** written_images;
+  size_t written_image_count;
+  size_t written_image_cap;
+  struct fx_vk_pass_state* prev_pass_state;
   struct fx_vk_image audio_image;
   bool has_audio_image;
   struct fx_vk_image stencil_image;
   bool has_stencil_image;
   enum fx_vk_stencil_mode stencil_mode;
+  enum fx_vk_stencil_mode last_stencil_mode;
+  bool stencil_state_valid;
   bool stencil_needs_clear;
   bool failed;
   int viewport_w;
@@ -67,31 +88,128 @@ struct fx_vk_pass_state {
   struct fx_render_pass* pass;
   struct wl_list layout_updates;
   struct wl_list* prev_layout_updates;
+  bool rendering_active;
+  VkImage rendering_target;
+  VkImage rendering_stencil;
+  int rendering_w;
+  int rendering_h;
   VkCommandBuffer prev_active_cmd;
+  struct fx_vk_frame_slot* slot;
+  struct vk_quad_instance quad_batch[FX_VK_QUAD_BATCH_CAP];
+  uint32_t quad_batch_count;
+  struct fx_vk_image* quad_batch_target;
+  enum fx_vk_blend_mode quad_batch_blend;
+  enum fx_vk_stencil_mode quad_batch_stencil_mode;
+  VkRect2D quad_batch_scissor;
 };
 
+static inline struct fx_vk_ubo_ring* vk_pass_ubo_ring(struct fx_render_pass* pass) {
+  struct fx_vk_pass_state* state = pass->vk_state;
+  if (state != NULL && state->slot != NULL) {
+    return &state->slot->ubo_ring;
+  }
+  return &pass->buffer->renderer->ubo_ring;
+}
+
+static inline VkDescriptorPool vk_pass_desc_pool(struct fx_render_pass* pass) {
+  struct fx_vk_pass_state* state = pass->vk_state;
+  if (state != NULL && state->slot != NULL) {
+    return state->slot->desc_pool;
+  }
+  return pass->buffer->renderer->vk->desc_pool;
+}
+
 static bool vk_pass_flush_and_rebegin(struct fx_render_pass* pass);
+static void vk_pass_flush_quad_batch(struct fx_render_pass* pass);
+
+static void vk_pass_end_rendering(struct fx_render_pass* pass) {
+  vk_pass_flush_quad_batch(pass);
+  struct fx_vk_pass_state* state = pass->vk_state;
+  if (state == NULL || !state->rendering_active) {
+    return;
+  }
+  VkCommandBuffer cmd = (VkCommandBuffer)pass->vk_cmd;
+  if (cmd != VK_NULL_HANDLE) {
+    vkCmdEndRendering(cmd);
+  }
+  state->rendering_active = false;
+  state->rendering_target = VK_NULL_HANDLE;
+  state->rendering_stencil = VK_NULL_HANDLE;
+  state->rendering_w = 0;
+  state->rendering_h = 0;
+}
 
 static bool vk_pass_track_external_sampled(struct fx_vk_pass_state* state, struct fx_vk_image* img) {
   if (state == NULL || img == NULL || !img->is_external || img->owned) {
     return true;
   }
   for (size_t i = 0; i < state->external_sampled_count; i++) {
-    if (state->external_sampled[i] == img) {
+    if (state->external_sampled[i].image == img) {
       return true;
     }
   }
   if (state->external_sampled_count == state->external_sampled_cap) {
     size_t new_cap = state->external_sampled_cap == 0 ? 8 : state->external_sampled_cap * 2;
-    struct fx_vk_image** next = realloc(state->external_sampled, new_cap * sizeof(*next));
+    struct fx_vk_external_sample* next = realloc(state->external_sampled, new_cap * sizeof(*next));
     if (next == NULL) {
       return false;
     }
     state->external_sampled = next;
     state->external_sampled_cap = new_cap;
   }
-  state->external_sampled[state->external_sampled_count++] = img;
+  state->external_sampled[state->external_sampled_count++] = (struct fx_vk_external_sample){
+      .image = img,
+      .buffer = img->backing_buffer != NULL ? wlr_buffer_lock(img->backing_buffer) : NULL,
+  };
   return true;
+}
+
+static void vk_pass_track_image(struct fx_vk_image*** arr, size_t* count, size_t* cap, struct fx_vk_image* img) {
+  if (img == NULL || img->image == VK_NULL_HANDLE) {
+    return;
+  }
+  for (size_t i = 0; i < *count; i++) {
+    if ((*arr)[i] == img) {
+      return;
+    }
+  }
+  if (*count == *cap) {
+    size_t new_cap = *cap == 0 ? 16 : *cap * 2;
+    struct fx_vk_image** next = realloc(*arr, new_cap * sizeof(*next));
+    if (next == NULL) {
+      return;
+    }
+    *arr = next;
+    *cap = new_cap;
+  }
+  (*arr)[(*count)++] = img;
+}
+
+void fx_pass_untrack_image(struct fx_renderer* renderer, const struct fx_vk_image* img) {
+  if (renderer == NULL || img == NULL) {
+    return;
+  }
+  for (struct fx_vk_pass_state* state = renderer->active_pass_state; state != NULL; state = state->prev_pass_state) {
+    for (size_t i = 0; i < state->read_image_count; i++) {
+      if (state->read_images[i] == img) {
+        state->read_images[i] = NULL;
+      }
+    }
+    for (size_t i = 0; i < state->written_image_count; i++) {
+      if (state->written_images[i] == img) {
+        state->written_images[i] = NULL;
+      }
+    }
+    for (size_t i = 0; i < state->external_sampled_count; i++) {
+      if (state->external_sampled[i].image == img) {
+        state->external_sampled[i].image = NULL;
+      }
+    }
+    if (state->quad_batch_target == img) {
+      state->quad_batch_target = NULL;
+      state->quad_batch_count = 0;
+    }
+  }
 }
 
 static void vk_pass_release_external_sampled(struct fx_vk_pass_state* state, VkCommandBuffer cmd) {
@@ -99,9 +217,19 @@ static void vk_pass_release_external_sampled(struct fx_vk_pass_state* state, VkC
     return;
   }
   for (size_t i = 0; i < state->external_sampled_count; i++) {
-    fx_vk_image_release_foreign(state->external_sampled[i], cmd);
+    if (state->external_sampled[i].image != NULL) {
+      fx_vk_image_release_foreign(state->external_sampled[i].image, cmd);
+    }
   }
-  state->external_sampled_count = 0;
+}
+
+static void vk_pass_unlock_external_samples(struct fx_vk_pass_state* state) {
+  while (state->external_sampled_count > 0) {
+    struct fx_vk_external_sample* sample = &state->external_sampled[--state->external_sampled_count];
+    if (sample->buffer != NULL) {
+      wlr_buffer_unlock(sample->buffer);
+    }
+  }
 }
 
 static bool vk_pass_ensure_stencil(struct fx_render_pass* pass, int width, int height) {
@@ -114,10 +242,15 @@ static bool vk_pass_ensure_stencil(struct fx_render_pass* pass, int width, int h
     return true;
   }
   if (state->has_stencil_image) {
-    if (!vk_pass_flush_and_rebegin(pass)) {
-      return false;
+    vk_pass_end_rendering(pass);
+    if (state->slot != NULL) {
+      fx_renderer_retire_image(pass->buffer->renderer, state->slot, &state->stencil_image);
+    } else {
+      if (!vk_pass_flush_and_rebegin(pass)) {
+        return false;
+      }
+      fx_vk_image_destroy(&state->stencil_image);
     }
-    fx_vk_image_destroy(&state->stencil_image);
     state->has_stencil_image = false;
   }
   if (!fx_vk_image_create_stencil(vk, width, height, &state->stencil_image)) {
@@ -149,6 +282,13 @@ struct fx_vk_sampler_binding {
   struct fx_vk_image* image;
   bool nearest;
 };
+
+static bool vk_draw_quad(
+    struct fx_render_pass* pass, struct fx_vk_image* target_img, enum fx_vk_shader_id shader_id,
+    enum fx_vk_blend_mode blend, const struct vk_vert_ubo* vert_ubo, const void* frag_ubo, size_t frag_ubo_size,
+    const struct fx_vk_sampler_binding samplers[FX_VK_MAX_SAMPLERS], const struct wlr_box* box,
+    const pixman_region32_t* clip
+);
 
 static inline int fb_width(const struct fx_framebuffer* fb) {
   return fb->buffer != NULL ? fb->buffer->width : fb->image.width;
@@ -302,17 +442,50 @@ static bool vk_pass_wait_dmabuf(struct fx_render_pass* pass, const struct wlr_dm
   return true;
 }
 
-static bool vk_pass_submit_cmd(struct fx_render_pass* pass, bool export_sync, int* out_sync_fd) {
+static bool vk_pass_import_dmabuf_fence(struct wlr_buffer* buffer, int sync_fd, uint32_t access) {
+  struct wlr_dmabuf_attributes dmabuf = {0};
+  if (sync_fd < 0 || !wlr_buffer_get_dmabuf(buffer, &dmabuf) || dmabuf.n_planes == 0) {
+    return false;
+  }
+  struct dma_buf_import_sync_file fence = {.flags = access, .fd = sync_fd};
+  for (int i = 0; i < dmabuf.n_planes; i++) {
+    int result;
+    do {
+      result = ioctl(dmabuf.fd[i], DMA_BUF_IOCTL_IMPORT_SYNC_FILE, &fence);
+    } while (result < 0 && errno == EINTR);
+    if (result < 0) {
+      return false;
+    }
+  }
+  return true;
+}
+
+static bool vk_pass_fence_external_samples(const struct fx_vk_pass_state* state, int sync_fd) {
+  for (size_t i = 0; i < state->external_sampled_count; i++) {
+    struct wlr_buffer* buffer = state->external_sampled[i].buffer;
+    if (buffer == NULL || !vk_pass_import_dmabuf_fence(buffer, sync_fd, DMA_BUF_SYNC_READ)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+static bool vk_pass_submit_cmd(struct fx_render_pass* pass, bool export_sync, bool force_sync, int* out_sync_fd) {
   if (out_sync_fd != NULL) {
     *out_sync_fd = -1;
   }
   struct fx_renderer* renderer = pass->buffer->renderer;
   struct fx_vk_device* vk = renderer->vk;
   struct fx_vk_pass_state* state = pass->vk_state;
+  struct fx_vk_frame_slot* slot = state != NULL ? state->slot : NULL;
   VkCommandBuffer cmd = (VkCommandBuffer)pass->vk_cmd;
   if (cmd == VK_NULL_HANDLE) {
     return true;
   }
+  if (state->failed) {
+    return false;
+  }
+  vk_pass_end_rendering(pass);
   if (state->failed) {
     return false;
   }
@@ -324,26 +497,25 @@ static bool vk_pass_submit_cmd(struct fx_render_pass* pass, bool export_sync, in
     return false;
   }
 
-  VkFenceCreateInfo fence_info = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
   VkFence fence = VK_NULL_HANDLE;
-  res = vkCreateFence(vk->dev, &fence_info, NULL, &fence);
-  if (res != VK_SUCCESS) {
-    wlr_log(WLR_ERROR, "vkCreateFence failed: %d", res);
-    return false;
+  bool owns_fence = false;
+  if (slot != NULL) {
+    fence = slot->fence;
+  } else {
+    VkFenceCreateInfo fence_info = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    res = vkCreateFence(vk->dev, &fence_info, NULL, &fence);
+    if (res != VK_SUCCESS) {
+      wlr_log(WLR_ERROR, "vkCreateFence failed: %d", res);
+      return false;
+    }
+    owns_fence = true;
   }
 
   VkSemaphore signal_sem = VK_NULL_HANDLE;
   VkSemaphoreSubmitInfo signal_sem_info = {0};
   if (export_sync && vk->procs.get_semaphore_fd != NULL) {
-    VkExportSemaphoreCreateInfo export_info = {
-        .sType = VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO,
-        .handleTypes = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT,
-    };
-    VkSemaphoreCreateInfo sem_info = {
-        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
-        .pNext = &export_info,
-    };
-    if (vkCreateSemaphore(vk->dev, &sem_info, NULL, &signal_sem) == VK_SUCCESS) {
+    signal_sem = fx_renderer_acquire_sync_fd_semaphore(renderer);
+    if (signal_sem != VK_NULL_HANDLE) {
       signal_sem_info = (VkSemaphoreSubmitInfo){
           .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
           .semaphore = signal_sem,
@@ -352,20 +524,29 @@ static bool vk_pass_submit_cmd(struct fx_render_pass* pass, bool export_sync, in
     }
   }
 
+  VkSemaphoreSubmitInfo stack_waits[16];
   VkSemaphoreSubmitInfo* wait_infos = NULL;
+  bool heap_waits = false;
   uint32_t wait_count = 0;
   if (state != NULL && state->wait_sem_count > 0) {
-    wait_infos = calloc(state->wait_sem_count, sizeof(*wait_infos));
-    if (wait_infos == NULL) {
-      wlr_log_errno(WLR_ERROR, "Allocation failed");
-      vkDestroyFence(vk->dev, fence, NULL);
-      if (signal_sem != VK_NULL_HANDLE) {
-        vkDestroySemaphore(vk->dev, signal_sem, NULL);
-      }
-      vk_pass_destroy_wait_sems(vk, state);
-      return false;
-    }
     wait_count = (uint32_t)state->wait_sem_count;
+    if (wait_count <= 16) {
+      wait_infos = stack_waits;
+    } else {
+      wait_infos = calloc(wait_count, sizeof(*wait_infos));
+      if (wait_infos == NULL) {
+        wlr_log_errno(WLR_ERROR, "Allocation failed");
+        if (owns_fence) {
+          vkDestroyFence(vk->dev, fence, NULL);
+        }
+        if (signal_sem != VK_NULL_HANDLE) {
+          vkDestroySemaphore(vk->dev, signal_sem, NULL);
+        }
+        vk_pass_destroy_wait_sems(vk, state);
+        return false;
+      }
+      heap_waits = true;
+    }
     for (uint32_t i = 0; i < wait_count; i++) {
       wait_infos[i] = (VkSemaphoreSubmitInfo){
           .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
@@ -373,6 +554,22 @@ static bool vk_pass_submit_cmd(struct fx_render_pass* pass, bool export_sync, in
           .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
       };
     }
+  }
+
+  VkSemaphoreSubmitInfo signal_sem_infos[2];
+  uint32_t signal_sem_count = 0;
+  uint64_t submit_timeline_val = 0;
+  if (vk->timeline_sem != VK_NULL_HANDLE) {
+    submit_timeline_val = ++vk->timeline_value;
+    signal_sem_infos[signal_sem_count++] = (VkSemaphoreSubmitInfo){
+        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+        .semaphore = vk->timeline_sem,
+        .value = submit_timeline_val,
+        .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+    };
+  }
+  if (signal_sem != VK_NULL_HANDLE) {
+    signal_sem_infos[signal_sem_count++] = signal_sem_info;
   }
 
   VkCommandBufferSubmitInfo cmd_info = {
@@ -385,19 +582,56 @@ static bool vk_pass_submit_cmd(struct fx_render_pass* pass, bool export_sync, in
       .pWaitSemaphoreInfos = wait_infos,
       .commandBufferInfoCount = 1,
       .pCommandBufferInfos = &cmd_info,
-      .signalSemaphoreInfoCount = signal_sem != VK_NULL_HANDLE ? 1 : 0,
-      .pSignalSemaphoreInfos = signal_sem != VK_NULL_HANDLE ? &signal_sem_info : NULL,
+      .signalSemaphoreInfoCount = signal_sem_count,
+      .pSignalSemaphoreInfos = signal_sem_count > 0 ? signal_sem_infos : NULL,
   };
   res = vkQueueSubmit2(vk->queue, 1, &submit_info, fence);
-  free(wait_infos);
-  if (res == VK_SUCCESS) {
-    fx_vk_image_finish_layout_updates(&state->layout_updates, true);
-    TRACY_GPU_CONTEXT_FINISH_BATCH(renderer, cmd, true);
-  } else {
+  if (heap_waits) {
+    free(wait_infos);
+  }
+  if (res != VK_SUCCESS) {
+    if (submit_timeline_val != 0) {
+      vk->timeline_value--;
+    }
     wlr_log(WLR_ERROR, "vkQueueSubmit2 failed: %d", res);
+    if (res == VK_ERROR_DEVICE_LOST && !renderer->lost) {
+      renderer->lost = true;
+      wl_signal_emit_mutable(&renderer->wlr_renderer.events.lost, NULL);
+    }
+    if (owns_fence) {
+      vkDestroyFence(vk->dev, fence, NULL);
+    }
+    if (signal_sem != VK_NULL_HANDLE) {
+      vkDestroySemaphore(vk->dev, signal_sem, NULL);
+    }
+    vk_pass_destroy_wait_sems(vk, state);
+    return false;
   }
 
-  if (res == VK_SUCCESS && signal_sem != VK_NULL_HANDLE && out_sync_fd != NULL) {
+  fx_vk_image_finish_layout_updates(&state->layout_updates, true);
+  TRACY_GPU_CONTEXT_FINISH_BATCH(renderer, cmd, true);
+
+  if (submit_timeline_val != 0 && state != NULL) {
+    for (size_t i = 0; i < state->read_image_count; i++) {
+      struct fx_vk_image* img = state->read_images[i];
+      if (img != NULL && img->image != VK_NULL_HANDLE && submit_timeline_val > img->last_read_timeline) {
+        img->last_read_timeline = submit_timeline_val;
+      }
+    }
+    for (size_t i = 0; i < state->written_image_count; i++) {
+      struct fx_vk_image* img = state->written_images[i];
+      if (img != NULL && img->image != VK_NULL_HANDLE && submit_timeline_val > img->last_write_timeline) {
+        img->last_write_timeline = submit_timeline_val;
+      }
+    }
+    state->read_image_count = 0;
+    state->written_image_count = 0;
+  }
+
+  // Temporary SYNC_FD export resets the semaphore payload to unsignaled; only
+  // recycle it when export succeeded so a signaled semaphore is never reused.
+  bool signal_sem_reset = false;
+  if (signal_sem != VK_NULL_HANDLE && out_sync_fd != NULL) {
     VkSemaphoreGetFdInfoKHR get_fd_info = {
         .sType = VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR,
         .semaphore = signal_sem,
@@ -406,14 +640,35 @@ static bool vk_pass_submit_cmd(struct fx_render_pass* pass, bool export_sync, in
     int fd = -1;
     if (vk->procs.get_semaphore_fd(vk->dev, &get_fd_info, &fd) == VK_SUCCESS) {
       *out_sync_fd = fd;
+      signal_sem_reset = true;
     }
   }
 
-  if (res == VK_SUCCESS) {
-    res = vkWaitForFences(vk->dev, 1, &fence, VK_TRUE, UINT64_MAX);
-    if (res != VK_SUCCESS) {
-      wlr_log(WLR_ERROR, "vkWaitForFences failed: %d", res);
+  if (slot != NULL) {
+    slot->in_flight = true;
+    renderer->last_submitted_slot = slot;
+    if (signal_sem != VK_NULL_HANDLE) {
+      if (signal_sem_reset) {
+        fx_renderer_retire_sync_fd_semaphore(renderer, slot, signal_sem);
+      } else {
+        fx_renderer_retire_semaphore(renderer, slot, signal_sem);
+      }
     }
+    for (size_t i = 0; i < state->wait_sem_count; i++) {
+      fx_renderer_retire_semaphore(renderer, slot, state->wait_sems[i]);
+    }
+    state->wait_sem_count = 0;
+    state->desc_set_count = 0;
+    if (force_sync) {
+      return fx_renderer_frame_slot_wait_and_reset(renderer, slot);
+    }
+    return true;
+  }
+
+  // Nested pass: always wait synchronously so outer pass can immediately sample the result.
+  res = vkWaitForFences(vk->dev, 1, &fence, VK_TRUE, UINT64_MAX);
+  if (res != VK_SUCCESS) {
+    wlr_log(WLR_ERROR, "vkWaitForFences failed: %d", res);
   }
   if (res == VK_ERROR_DEVICE_LOST && !renderer->lost) {
     renderer->lost = true;
@@ -421,28 +676,35 @@ static bool vk_pass_submit_cmd(struct fx_render_pass* pass, bool export_sync, in
   }
   vkDestroyFence(vk->dev, fence, NULL);
   if (signal_sem != VK_NULL_HANDLE) {
-    vkDestroySemaphore(vk->dev, signal_sem, NULL);
+    if (res == VK_SUCCESS && signal_sem_reset && renderer->sync_fd_sem_pool_len < FX_VK_SYNC_FD_SEM_POOL_CAP) {
+      renderer->sync_fd_sem_pool[renderer->sync_fd_sem_pool_len++] = signal_sem;
+    } else {
+      vkDestroySemaphore(vk->dev, signal_sem, NULL);
+    }
   }
   vk_pass_destroy_wait_sems(vk, state);
+  fx_vk_ubo_ring_reset(&renderer->ubo_ring);
 
   if (state != NULL && state->desc_set_count > 0) {
     vkFreeDescriptorSets(vk->dev, vk->desc_pool, (uint32_t)state->desc_set_count, state->desc_sets);
     state->desc_set_count = 0;
   }
-  if (state == NULL || state->prev_active_cmd == VK_NULL_HANDLE) {
-    fx_vk_ubo_ring_reset(&renderer->ubo_ring);
-  }
   return res == VK_SUCCESS;
 }
 
 static bool vk_pass_flush_and_rebegin(struct fx_render_pass* pass) {
-  if (!vk_pass_submit_cmd(pass, false, NULL)) {
+  if (!vk_pass_submit_cmd(pass, false, true, NULL)) {
     pass->vk_state->failed = true;
     return false;
   }
+  struct fx_vk_pass_state* state = pass->vk_state;
+  vk_pass_unlock_external_samples(state);
+  if (state != NULL) {
+    state->stencil_state_valid = false;
+  }
   VkCommandBuffer cmd = (VkCommandBuffer)pass->vk_cmd;
-  if (vkResetCommandBuffer(cmd, 0) != VK_SUCCESS) {
-    pass->vk_state->failed = true;
+  if (state->slot == NULL && vkResetCommandBuffer(cmd, 0) != VK_SUCCESS) {
+    state->failed = true;
     return false;
   }
   VkCommandBufferBeginInfo begin_info = {
@@ -457,16 +719,17 @@ static bool vk_pass_flush_and_rebegin(struct fx_render_pass* pass) {
   return true;
 }
 
-static VkDescriptorSet vk_pass_alloc_desc_set(struct fx_render_pass* pass) {
+static VkDescriptorSet vk_pass_alloc_desc_set_layout(struct fx_render_pass* pass, VkDescriptorSetLayout layout) {
   struct fx_renderer* renderer = pass->buffer->renderer;
   struct fx_vk_device* vk = renderer->vk;
   struct fx_vk_pass_state* state = pass->vk_state;
+  VkDescriptorPool pool = vk_pass_desc_pool(pass);
 
   VkDescriptorSetAllocateInfo alloc_info = {
       .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
-      .descriptorPool = vk->desc_pool,
+      .descriptorPool = pool,
       .descriptorSetCount = 1,
-      .pSetLayouts = &vk->desc_layout,
+      .pSetLayouts = &layout,
   };
   VkDescriptorSet ds = VK_NULL_HANDLE;
   VkResult res = vkAllocateDescriptorSets(vk->dev, &alloc_info, &ds);
@@ -480,12 +743,12 @@ static VkDescriptorSet vk_pass_alloc_desc_set(struct fx_render_pass* pass) {
     wlr_log(WLR_ERROR, "vkAllocateDescriptorSets failed: %d", res);
     return VK_NULL_HANDLE;
   }
-  if (state != NULL) {
+  if (state != NULL && state->slot == NULL) {
     if (state->desc_set_count == state->desc_set_cap) {
       size_t new_cap = state->desc_set_cap == 0 ? 64 : state->desc_set_cap * 2;
       VkDescriptorSet* next = realloc(state->desc_sets, new_cap * sizeof(*next));
       if (next == NULL) {
-        vkFreeDescriptorSets(vk->dev, vk->desc_pool, 1, &ds);
+        vkFreeDescriptorSets(vk->dev, pool, 1, &ds);
         return VK_NULL_HANDLE;
       }
       state->desc_sets = next;
@@ -496,14 +759,22 @@ static VkDescriptorSet vk_pass_alloc_desc_set(struct fx_render_pass* pass) {
   return ds;
 }
 
-static void vk_clear_image(VkCommandBuffer cmd, struct fx_vk_image* img, float r, float g, float b, float a) {
+static VkDescriptorSet vk_pass_alloc_desc_set(struct fx_render_pass* pass) {
+  return vk_pass_alloc_desc_set_layout(pass, pass->buffer->renderer->vk->desc_layout);
+}
+
+static void vk_clear_image(struct fx_render_pass* pass, struct fx_vk_image* img, float r, float g, float b, float a) {
+  VkCommandBuffer cmd = (VkCommandBuffer)pass->vk_cmd;
   if (cmd == VK_NULL_HANDLE || img == NULL || img->image == VK_NULL_HANDLE || img->vk->active_cmd != cmd) {
     return;
   }
+  vk_pass_end_rendering(pass);
+  if (pass->vk_state->failed) {
+    return;
+  }
   fx_vk_image_transition(
-      img, cmd, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-      VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_2_TRANSFER_BIT,
-      VK_ACCESS_2_TRANSFER_WRITE_BIT
+      img, cmd, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, img->last_stage, img->last_access,
+      VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT
   );
   VkClearColorValue clear_val = {.float32 = {r, g, b, a}};
   VkImageSubresourceRange range = {
@@ -514,14 +785,407 @@ static void vk_clear_image(VkCommandBuffer cmd, struct fx_vk_image* img, float r
       .layerCount = 1,
   };
   vkCmdClearColorImage(cmd, img->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &clear_val, 1, &range);
+  if (pass->vk_state != NULL) {
+    vk_pass_track_image(
+        &pass->vk_state->written_images, &pass->vk_state->written_image_count, &pass->vk_state->written_image_cap, img
+    );
+  }
+}
+
+static void vk_pass_flush_quad_batch(struct fx_render_pass* pass) {
+  struct fx_vk_pass_state* pass_state = pass->vk_state;
+  if (pass_state == NULL || pass_state->quad_batch_count == 0) {
+    return;
+  }
+
+  const uint32_t count = pass_state->quad_batch_count;
+  struct fx_vk_image* target_img = pass_state->quad_batch_target;
+  const enum fx_vk_blend_mode blend = pass_state->quad_batch_blend;
+  const enum fx_vk_stencil_mode stencil_mode = pass_state->quad_batch_stencil_mode;
+  const VkRect2D scissor = pass_state->quad_batch_scissor;
+  pass_state->quad_batch_count = 0;
+
+  if (pass_state->failed) {
+    return;
+  }
+  if (target_img == NULL || target_img->view == VK_NULL_HANDLE) {
+    goto fail;
+  }
+
+  struct fx_renderer* renderer = pass->buffer->renderer;
+  struct fx_vk_device* vk = renderer->vk;
+  VkCommandBuffer cmd = (VkCommandBuffer)pass->vk_cmd;
+  if (cmd == VK_NULL_HANDLE) {
+    goto fail;
+  }
+
+  const bool use_stencil = stencil_mode != FX_VK_STENCIL_NONE
+      && pass_state->has_stencil_image
+      && pass_state->stencil_image.width == target_img->width
+      && pass_state->stencil_image.height == target_img->height;
+  VkPipeline pipeline = use_stencil
+      ? fx_vk_shaders_get_pipeline_stencil(
+            &renderer->shaders, FX_VK_SHADER_QUAD_INST, target_img->format, blend, stencil_mode,
+            pass_state->stencil_image.format
+        )
+      : fx_vk_shaders_get_pipeline(&renderer->shaders, FX_VK_SHADER_QUAD_INST, target_img->format, blend);
+  if (pipeline == VK_NULL_HANDLE) {
+    goto fail;
+  }
+
+  const bool use_push_desc = vk->has_push_descriptor;
+  VkDescriptorSet ds = VK_NULL_HANDLE;
+  if (!use_push_desc) {
+    ds = vk_pass_alloc_desc_set_layout(pass, vk->quad_inst_desc_layout);
+    if (ds == VK_NULL_HANDLE) {
+      goto fail;
+    }
+  }
+
+  const size_t data_size = (size_t)count * sizeof(struct vk_quad_instance);
+  struct fx_vk_ubo_ring* ubo_ring = vk_pass_ubo_ring(pass);
+  uint32_t ssbo_off = fx_vk_ubo_ring_push_ssbo(ubo_ring, pass_state->quad_batch, data_size);
+  if (ssbo_off == UINT32_MAX) {
+    if (!vk_pass_flush_and_rebegin(pass)) {
+      goto fail;
+    }
+    if (!use_push_desc) {
+      ds = vk_pass_alloc_desc_set_layout(pass, vk->quad_inst_desc_layout);
+      if (ds == VK_NULL_HANDLE) {
+        goto fail;
+      }
+    }
+    ssbo_off = fx_vk_ubo_ring_push_ssbo(ubo_ring, pass_state->quad_batch, data_size);
+    if (ssbo_off == UINT32_MAX) {
+      wlr_log(WLR_ERROR, "SSBO ring overflow");
+      goto fail;
+    }
+  }
+
+  const VkImage active_stencil = use_stencil ? pass_state->stencil_image.image : VK_NULL_HANDLE;
+  bool need_transition = target_img->layout != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
+      || target_img->foreign_owned
+      || (use_stencil && pass_state->stencil_image.layout != VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+  const bool need_restart = !pass_state->rendering_active
+      || pass_state->rendering_target != target_img->image
+      || pass_state->rendering_stencil != active_stencil
+      || pass_state->rendering_w != target_img->width
+      || pass_state->rendering_h != target_img->height
+      || (use_stencil && pass_state->stencil_needs_clear)
+      || need_transition;
+
+  vk_pass_track_image(
+      &pass_state->written_images, &pass_state->written_image_count, &pass_state->written_image_cap, target_img
+  );
+
+  if (need_restart) {
+    vk_pass_end_rendering(pass);
+    if (target_img->layout != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL || target_img->foreign_owned) {
+      fx_vk_image_transition(
+          target_img, cmd, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, target_img->last_stage, target_img->last_access,
+          VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+          VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT
+      );
+    } else {
+      VkImageMemoryBarrier2 barrier = {
+          .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+          .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+          .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+          .dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+          .dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+          .oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+          .newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+          .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+          .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+          .image = target_img->image,
+          .subresourceRange = {
+              .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+              .baseMipLevel = 0,
+              .levelCount = 1,
+              .baseArrayLayer = 0,
+              .layerCount = 1,
+          },
+      };
+      VkDependencyInfo dep = {
+          .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+          .imageMemoryBarrierCount = 1,
+          .pImageMemoryBarriers = &barrier,
+      };
+      vkCmdPipelineBarrier2(cmd, &dep);
+    }
+
+    VkRenderingAttachmentInfo depth_att = {0};
+    VkRenderingAttachmentInfo stencil_att = {0};
+    if (use_stencil) {
+      VkImageAspectFlags aspect = VK_IMAGE_ASPECT_STENCIL_BIT;
+      const bool has_depth = fx_vk_format_has_depth(pass_state->stencil_image.format);
+      if (has_depth) {
+        aspect |= VK_IMAGE_ASPECT_DEPTH_BIT;
+      }
+      if (pass_state->stencil_image.layout != VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL) {
+        fx_vk_cmd_transition_image(
+            cmd, pass_state->stencil_image.image, pass_state->stencil_image.layout,
+            VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0,
+            VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+            VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, aspect
+        );
+        pass_state->stencil_image.layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+      } else {
+        VkImageMemoryBarrier2 barrier = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+            .srcStageMask = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+            .srcAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+            .dstStageMask = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+            .dstAccessMask =
+                VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+            .oldLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+            .newLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = pass_state->stencil_image.image,
+            .subresourceRange = {
+                .aspectMask = aspect,
+                .baseMipLevel = 0,
+                .levelCount = 1,
+                .baseArrayLayer = 0,
+                .layerCount = 1,
+            },
+        };
+        VkDependencyInfo dep = {
+            .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+            .imageMemoryBarrierCount = 1,
+            .pImageMemoryBarriers = &barrier,
+        };
+        vkCmdPipelineBarrier2(cmd, &dep);
+      }
+      VkAttachmentLoadOp load_op =
+          pass_state->stencil_needs_clear ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
+      pass_state->stencil_needs_clear = false;
+      stencil_att = (VkRenderingAttachmentInfo){
+          .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+          .imageView = pass_state->stencil_image.view,
+          .imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+          .loadOp = load_op,
+          .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+          .clearValue = {.depthStencil = {.depth = 0.0F, .stencil = 0}},
+      };
+      if (has_depth) {
+        depth_att = (VkRenderingAttachmentInfo){
+            .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+            .imageView = pass_state->stencil_image.view,
+            .imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+            .loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+            .storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+        };
+      }
+    }
+
+    VkRenderingAttachmentInfo color_att = {
+        .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+        .imageView = target_img->view,
+        .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+        .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+        .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+    };
+    VkRenderingInfo render_info = {
+        .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+        .renderArea = {.offset = {0, 0}, .extent = {(uint32_t)target_img->width, (uint32_t)target_img->height}},
+        .layerCount = 1,
+        .colorAttachmentCount = 1,
+        .pColorAttachments = &color_att,
+        .pDepthAttachment =
+            (use_stencil && fx_vk_format_has_depth(pass_state->stencil_image.format)) ? &depth_att : NULL,
+        .pStencilAttachment = use_stencil ? &stencil_att : NULL,
+    };
+    vkCmdBeginRendering(cmd, &render_info);
+    pass_state->rendering_active = true;
+    pass_state->rendering_target = target_img->image;
+    pass_state->rendering_stencil = active_stencil;
+    pass_state->rendering_w = target_img->width;
+    pass_state->rendering_h = target_img->height;
+  }
+
+  VkDescriptorBufferInfo ssbo_info = {
+      .buffer = ubo_ring->buf,
+      .offset = use_push_desc ? ssbo_off : 0,
+      .range = data_size,
+  };
+  VkWriteDescriptorSet write = {
+      .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+      .dstSet = use_push_desc ? VK_NULL_HANDLE : ds,
+      .dstBinding = 0,
+      .descriptorCount = 1,
+      .descriptorType = use_push_desc ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC,
+      .pBufferInfo = &ssbo_info,
+  };
+  if (!use_push_desc) {
+    vkUpdateDescriptorSets(vk->dev, 1, &write, 0, NULL);
+  }
+
+  int vp_w = pass_state->viewport_w > 0 ? pass_state->viewport_w : target_img->width;
+  int vp_h = pass_state->viewport_h > 0 ? pass_state->viewport_h : target_img->height;
+  VkViewport vp = {
+      .x = 0.0F,
+      .y = 0.0F,
+      .width = (float)vp_w,
+      .height = (float)vp_h,
+      .minDepth = 0.0F,
+      .maxDepth = 1.0F,
+  };
+  vkCmdSetViewport(cmd, 0, 1, &vp);
+  if (use_stencil && (!pass_state->stencil_state_valid || pass_state->last_stencil_mode != stencil_mode)) {
+    vkCmdSetStencilTestEnable(cmd, VK_TRUE);
+    if (stencil_mode == FX_VK_STENCIL_WRITE) {
+      vkCmdSetStencilOp(
+          cmd, VK_STENCIL_FACE_FRONT_AND_BACK, VK_STENCIL_OP_KEEP, VK_STENCIL_OP_REPLACE, VK_STENCIL_OP_KEEP,
+          VK_COMPARE_OP_ALWAYS
+      );
+      vkCmdSetStencilCompareMask(cmd, VK_STENCIL_FACE_FRONT_AND_BACK, 0xFF);
+      vkCmdSetStencilWriteMask(cmd, VK_STENCIL_FACE_FRONT_AND_BACK, 0xFF);
+      vkCmdSetStencilReference(cmd, VK_STENCIL_FACE_FRONT_AND_BACK, 1);
+    } else {
+      vkCmdSetStencilOp(
+          cmd, VK_STENCIL_FACE_FRONT_AND_BACK, VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP,
+          VK_COMPARE_OP_EQUAL
+      );
+      vkCmdSetStencilCompareMask(cmd, VK_STENCIL_FACE_FRONT_AND_BACK, 0xFF);
+      vkCmdSetStencilWriteMask(cmd, VK_STENCIL_FACE_FRONT_AND_BACK, 0);
+      vkCmdSetStencilReference(cmd, VK_STENCIL_FACE_FRONT_AND_BACK, 1);
+    }
+    pass_state->last_stencil_mode = stencil_mode;
+    pass_state->stencil_state_valid = true;
+  } else if (!use_stencil && pass_state != NULL) {
+    pass_state->stencil_state_valid = false;
+  }
+  vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+  fx_vk_cmd_set_blend_state(vk, cmd, blend, use_stencil && stencil_mode == FX_VK_STENCIL_WRITE);
+  if (use_push_desc) {
+    vk->procs.cmd_push_descriptor_set(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk->quad_inst_pipe_layout, 0, 1, &write);
+  } else {
+    uint32_t dyn_off = ssbo_off;
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk->quad_inst_pipe_layout, 0, 1, &ds, 1, &dyn_off);
+  }
+  vkCmdSetScissor(cmd, 0, 1, &scissor);
+  vkCmdDraw(cmd, 4, count, 0, 0);
+  return;
+
+fail:
+  wlr_log(WLR_ERROR, "Failed to record Vulkan quad batch");
+  pass_state->failed = true;
+}
+
+static void vk_queue_solid_quad(
+    struct fx_render_pass* pass, struct fx_vk_image* target_img, enum fx_vk_blend_mode blend, const float proj[16],
+    const float color[4], const struct wlr_box* box, const pixman_region32_t* clip
+) {
+  struct fx_vk_pass_state* pass_state = pass->vk_state;
+  if (pass_state->failed || box->width <= 0 || box->height <= 0) {
+    return;
+  }
+  if (target_img == NULL || target_img->view == VK_NULL_HANDLE) {
+    pass_state->failed = true;
+    return;
+  }
+
+  pixman_region32_t region;
+  pixman_region32_init_rect(&region, box->x, box->y, box->width, box->height);
+  if (clip != NULL) {
+    pixman_region32_intersect(&region, &region, clip);
+  }
+  pixman_region32_t bounds;
+  pixman_region32_init_rect(&bounds, 0, 0, target_img->width, target_img->height);
+  pixman_region32_intersect(&region, &region, &bounds);
+  pixman_region32_fini(&bounds);
+
+  int rects_len = 0;
+  const pixman_box32_t* rects = pixman_region32_rectangles(&region, &rects_len);
+  if (rects_len == 0) {
+    pixman_region32_fini(&region);
+    return;
+  }
+
+  const int clamp_x1 = box->x > 0 ? box->x : 0;
+  const int clamp_y1 = box->y > 0 ? box->y : 0;
+  const int clamp_x2 = (box->x + box->width) < target_img->width ? (box->x + box->width) : target_img->width;
+  const int clamp_y2 = (box->y + box->height) < target_img->height ? (box->y + box->height) : target_img->height;
+  const enum fx_vk_stencil_mode stencil_mode = (pass_state->stencil_mode != FX_VK_STENCIL_NONE
+                                                && pass_state->has_stencil_image
+                                                && pass_state->stencil_image.width == target_img->width
+                                                && pass_state->stencil_image.height == target_img->height)
+      ? pass_state->stencil_mode
+      : FX_VK_STENCIL_NONE;
+
+  for (int i = 0; i < rects_len; i++) {
+    const pixman_box32_t* r = &rects[i];
+    if (r->x2 <= r->x1 || r->y2 <= r->y1) {
+      continue;
+    }
+    VkRect2D scissor;
+    if (r->x1 == clamp_x1 && r->y1 == clamp_y1 && r->x2 == clamp_x2 && r->y2 == clamp_y2) {
+      scissor = (VkRect2D){
+          .offset = {0, 0},
+          .extent = {(uint32_t)target_img->width, (uint32_t)target_img->height},
+      };
+    } else {
+      scissor = (VkRect2D){
+          .offset = {r->x1, r->y1},
+          .extent = {(uint32_t)(r->x2 - r->x1), (uint32_t)(r->y2 - r->y1)},
+      };
+    }
+    if (pass_state->quad_batch_count > 0
+        && (pass_state->quad_batch_count == FX_VK_QUAD_BATCH_CAP
+            || pass_state->quad_batch_target != target_img
+            || pass_state->quad_batch_blend != blend
+            || pass_state->quad_batch_stencil_mode != stencil_mode
+            || pass_state->quad_batch_scissor.offset.x != scissor.offset.x
+            || pass_state->quad_batch_scissor.offset.y != scissor.offset.y
+            || pass_state->quad_batch_scissor.extent.width != scissor.extent.width
+            || pass_state->quad_batch_scissor.extent.height != scissor.extent.height)) {
+      vk_pass_flush_quad_batch(pass);
+      if (pass_state->failed) {
+        break;
+      }
+    }
+    if (pass_state->quad_batch_count == 0) {
+      pass_state->quad_batch_target = target_img;
+      pass_state->quad_batch_blend = blend;
+      pass_state->quad_batch_stencil_mode = stencil_mode;
+      pass_state->quad_batch_scissor = scissor;
+    }
+    struct vk_quad_instance* inst = &pass_state->quad_batch[pass_state->quad_batch_count++];
+    memcpy(inst->proj, proj, sizeof(inst->proj));
+    memcpy(inst->color, color, sizeof(inst->color));
+  }
+
+  pixman_region32_fini(&region);
+}
+
+static bool vk_pin_effect_shader(struct fx_vk_frame_slot* slot, struct fx_effect_shader* shader) {
+  for (size_t i = 0; i < slot->shader_count; i++) {
+    if (slot->shaders[i] == shader) {
+      return true;
+    }
+  }
+  if (slot->shader_count == slot->shader_cap) {
+    size_t cap = slot->shader_cap == 0 ? 8 : slot->shader_cap * 2;
+    struct fx_effect_shader** shaders = realloc(slot->shaders, cap * sizeof(*shaders));
+    if (shaders == NULL) {
+      return false;
+    }
+    slot->shaders = shaders;
+    slot->shader_cap = cap;
+  }
+  slot->shaders[slot->shader_count++] = fx_effect_shader_ref(shader);
+  return true;
 }
 
 static bool vk_draw_quad_pipeline(
-    struct fx_render_pass* pass, struct fx_vk_image* target_img, VkPipeline pipeline,
-    const struct vk_vert_ubo* vert_ubo, const void* frag_ubo, size_t frag_ubo_size,
+    struct fx_render_pass* pass, struct fx_vk_image* target_img, VkPipeline pipeline, enum fx_vk_blend_mode blend,
+    struct fx_effect_shader* shader, const struct vk_vert_ubo* vert_ubo, const void* frag_ubo, size_t frag_ubo_size,
     const struct fx_vk_sampler_binding samplers[FX_VK_MAX_SAMPLERS], const struct wlr_box* box,
     const pixman_region32_t* clip
 ) {
+  vk_pass_flush_quad_batch(pass);
   if (pass->vk_state->failed) {
     return false;
   }
@@ -562,173 +1226,135 @@ static bool vk_draw_quad_pipeline(
   const void* frag_ptr = (frag_ubo != NULL && frag_ubo_size > 0) ? frag_ubo : dummy_frag;
   size_t frag_sz = (frag_ubo != NULL && frag_ubo_size > 0) ? frag_ubo_size : sizeof(dummy_frag);
 
-  VkDescriptorSet ds = vk_pass_alloc_desc_set(pass);
-  if (ds == VK_NULL_HANDLE) {
-    goto fail;
-  }
-
-  uint32_t vert_off = fx_vk_ubo_ring_push(&renderer->ubo_ring, vert_ubo, sizeof(*vert_ubo));
-  uint32_t frag_off =
-      vert_off != UINT32_MAX ? fx_vk_ubo_ring_push(&renderer->ubo_ring, frag_ptr, frag_sz) : UINT32_MAX;
-  if (vert_off == UINT32_MAX || frag_off == UINT32_MAX) {
-    if (!vk_pass_flush_and_rebegin(pass)) {
-      goto fail;
-    }
+  const bool use_push_desc = vk->has_push_descriptor;
+  VkDescriptorSet ds = VK_NULL_HANDLE;
+  if (!use_push_desc) {
     ds = vk_pass_alloc_desc_set(pass);
     if (ds == VK_NULL_HANDLE) {
       goto fail;
     }
-    vert_off = fx_vk_ubo_ring_push(&renderer->ubo_ring, vert_ubo, sizeof(*vert_ubo));
-    frag_off = fx_vk_ubo_ring_push(&renderer->ubo_ring, frag_ptr, frag_sz);
+  }
+
+  struct fx_vk_ubo_ring* ubo_ring = vk_pass_ubo_ring(pass);
+  uint32_t vert_off = fx_vk_ubo_ring_push(ubo_ring, vert_ubo, sizeof(*vert_ubo));
+  uint32_t frag_off = vert_off != UINT32_MAX ? fx_vk_ubo_ring_push(ubo_ring, frag_ptr, frag_sz) : UINT32_MAX;
+  if (vert_off == UINT32_MAX || frag_off == UINT32_MAX) {
+    if (!vk_pass_flush_and_rebegin(pass)) {
+      goto fail;
+    }
+    if (!use_push_desc) {
+      ds = vk_pass_alloc_desc_set(pass);
+      if (ds == VK_NULL_HANDLE) {
+        goto fail;
+      }
+    }
+    vert_off = fx_vk_ubo_ring_push(ubo_ring, vert_ubo, sizeof(*vert_ubo));
+    frag_off = fx_vk_ubo_ring_push(ubo_ring, frag_ptr, frag_sz);
     if (vert_off == UINT32_MAX || frag_off == UINT32_MAX) {
       wlr_log(WLR_ERROR, "UBO ring overflow");
       goto fail;
     }
   }
 
-  if (renderer->dummy_tex.layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
-    fx_vk_image_transition(
-        &renderer->dummy_tex, cmd, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-        VK_ACCESS_2_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT
+  struct fx_vk_pass_state* pass_state = pass->vk_state;
+  const bool use_stencil = pass_state != NULL
+      && pass_state->stencil_mode != FX_VK_STENCIL_NONE
+      && pass_state->has_stencil_image
+      && pass_state->stencil_image.width == target_img->width
+      && pass_state->stencil_image.height == target_img->height;
+  const VkImage active_stencil = use_stencil ? pass_state->stencil_image.image : VK_NULL_HANDLE;
+
+  bool need_transition = renderer->dummy_tex.layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+  if (!need_transition) {
+    for (int i = 0; i < FX_VK_MAX_SAMPLERS; i++) {
+      if (samplers != NULL && samplers[i].image != NULL && samplers[i].image->image != VK_NULL_HANDLE) {
+        if (samplers[i].image->layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+            || samplers[i].image->foreign_owned
+            || (samplers[i].image->last_stage & VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT) == 0) {
+          need_transition = true;
+          break;
+        }
+      }
+    }
+  }
+  if (!need_transition) {
+    if (target_img->layout != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL || target_img->foreign_owned) {
+      need_transition = true;
+    } else if (use_stencil && pass_state->stencil_image.layout != VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL) {
+      need_transition = true;
+    }
+  }
+
+  const bool need_restart = pass_state == NULL
+      || !pass_state->rendering_active
+      || pass_state->rendering_target != target_img->image
+      || pass_state->rendering_stencil != active_stencil
+      || pass_state->rendering_w != target_img->width
+      || pass_state->rendering_h != target_img->height
+      || (use_stencil && pass_state->stencil_needs_clear)
+      || need_transition;
+
+  if (pass_state != NULL) {
+    vk_pass_track_image(
+        &pass_state->written_images, &pass_state->written_image_count, &pass_state->written_image_cap, target_img
     );
   }
   for (int i = 0; i < FX_VK_MAX_SAMPLERS; i++) {
     if (samplers != NULL && samplers[i].image != NULL && samplers[i].image->image != VK_NULL_HANDLE) {
-      if (samplers[i].image->layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL || samplers[i].image->foreign_owned) {
-        fx_vk_image_transition(
-            samplers[i].image, cmd, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-            VK_ACCESS_2_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT
-        );
-      }
-      if (!vk_pass_track_external_sampled(pass->vk_state, samplers[i].image)) {
+      if (!vk_pass_track_external_sampled(pass_state, samplers[i].image)) {
         wlr_log_errno(WLR_ERROR, "Failed to track a sampled DMA-BUF");
         goto fail;
       }
+      if (pass_state != NULL && samplers[i].image != &renderer->dummy_tex) {
+        vk_pass_track_image(
+            &pass_state->read_images, &pass_state->read_image_count, &pass_state->read_image_cap, samplers[i].image
+        );
+      }
     }
   }
-  if (target_img->layout != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL || target_img->foreign_owned) {
-    fx_vk_image_transition(
-        target_img, cmd, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-        VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
-        VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-        VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT
-    );
-  } else {
-    VkImageMemoryBarrier2 barrier = {
-        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
-        .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-        .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
-        .dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-        .dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
-        .oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-        .newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-        .image = target_img->image,
-        .subresourceRange = {
-            .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
-            .baseMipLevel = 0,
-            .levelCount = 1,
-            .baseArrayLayer = 0,
-            .layerCount = 1,
-        },
-    };
-    VkDependencyInfo dep = {
-        .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
-        .imageMemoryBarrierCount = 1,
-        .pImageMemoryBarriers = &barrier,
-    };
-    vkCmdPipelineBarrier2(cmd, &dep);
-  }
 
-  VkDescriptorBufferInfo vert_buf_info = {
-      .buffer = renderer->ubo_ring.buf,
-      .offset = 0,
-      .range = sizeof(*vert_ubo),
-  };
-  VkDescriptorBufferInfo frag_buf_info = {
-      .buffer = renderer->ubo_ring.buf,
-      .offset = 0,
-      .range = frag_sz,
-  };
-  VkDescriptorImageInfo img_infos[FX_VK_MAX_SAMPLERS];
-  VkWriteDescriptorSet writes[2 + FX_VK_MAX_SAMPLERS];
-  writes[0] = (VkWriteDescriptorSet){
-      .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-      .dstSet = ds,
-      .dstBinding = 0,
-      .descriptorCount = 1,
-      .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
-      .pBufferInfo = &vert_buf_info,
-  };
-  writes[1] = (VkWriteDescriptorSet){
-      .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-      .dstSet = ds,
-      .dstBinding = 1,
-      .descriptorCount = 1,
-      .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
-      .pBufferInfo = &frag_buf_info,
-  };
-  for (int i = 0; i < FX_VK_MAX_SAMPLERS; i++) {
-    struct fx_vk_image* simg =
-        (samplers != NULL && samplers[i].image != NULL && samplers[i].image->view != VK_NULL_HANDLE)
-        ? samplers[i].image
-        : &renderer->dummy_tex;
-    bool nearest = samplers != NULL && samplers[i].nearest;
-    img_infos[i] = (VkDescriptorImageInfo){
-        .sampler = nearest ? vk->sampler_nearest : vk->sampler_linear,
-        .imageView = simg->sample_view != VK_NULL_HANDLE ? simg->sample_view : simg->view,
-        .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-    };
-    writes[2 + i] = (VkWriteDescriptorSet){
-        .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-        .dstSet = ds,
-        .dstBinding = 2 + (uint32_t)i,
-        .descriptorCount = 1,
-        .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-        .pImageInfo = &img_infos[i],
-    };
-  }
-  vkUpdateDescriptorSets(vk->dev, 2 + FX_VK_MAX_SAMPLERS, writes, 0, NULL);
+  if (need_restart) {
+    vk_pass_end_rendering(pass);
 
-  struct fx_vk_pass_state* pass_state = pass->vk_state;
-  const bool use_stencil = pass_state != NULL && pass_state->stencil_mode != FX_VK_STENCIL_NONE
-      && pass_state->has_stencil_image
-      && pass_state->stencil_image.width == target_img->width
-      && pass_state->stencil_image.height == target_img->height;
-  VkRenderingAttachmentInfo depth_att = {0};
-  VkRenderingAttachmentInfo stencil_att = {0};
-  if (use_stencil) {
-    VkImageAspectFlags aspect = VK_IMAGE_ASPECT_STENCIL_BIT;
-    const bool has_depth = fx_vk_format_has_depth(pass_state->stencil_image.format);
-    if (has_depth) {
-      aspect |= VK_IMAGE_ASPECT_DEPTH_BIT;
-    }
-    if (pass_state->stencil_image.layout != VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL) {
-      fx_vk_cmd_transition_image(
-          cmd, pass_state->stencil_image.image, pass_state->stencil_image.layout,
-          VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-          VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0,
-          VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
-          VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
-          aspect
+    if (renderer->dummy_tex.layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+      fx_vk_image_transition(
+          &renderer->dummy_tex, cmd, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, renderer->dummy_tex.last_stage,
+          renderer->dummy_tex.last_access, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT
       );
-      pass_state->stencil_image.layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+    }
+    for (int i = 0; i < FX_VK_MAX_SAMPLERS; i++) {
+      if (samplers != NULL && samplers[i].image != NULL && samplers[i].image->image != VK_NULL_HANDLE) {
+        if (samplers[i].image->layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+            || samplers[i].image->foreign_owned
+            || (samplers[i].image->last_stage & VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT) == 0) {
+          fx_vk_image_transition(
+              samplers[i].image, cmd, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, samplers[i].image->last_stage,
+              samplers[i].image->last_access, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+              VK_ACCESS_2_SHADER_SAMPLED_READ_BIT
+          );
+        }
+      }
+    }
+    if (target_img->layout != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL || target_img->foreign_owned) {
+      fx_vk_image_transition(
+          target_img, cmd, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, target_img->last_stage, target_img->last_access,
+          VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+          VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT
+      );
     } else {
       VkImageMemoryBarrier2 barrier = {
           .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
-          .srcStageMask = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
-          .srcAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
-          .dstStageMask = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
-          .dstAccessMask =
-              VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
-          .oldLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-          .newLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+          .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+          .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+          .dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+          .dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+          .oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+          .newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
           .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
           .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-          .image = pass_state->stencil_image.image,
+          .image = target_img->image,
           .subresourceRange = {
-              .aspectMask = aspect,
+              .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
               .baseMipLevel = 0,
               .levelCount = 1,
               .baseArrayLayer = 0,
@@ -742,45 +1368,156 @@ static bool vk_draw_quad_pipeline(
       };
       vkCmdPipelineBarrier2(cmd, &dep);
     }
-    VkAttachmentLoadOp load_op =
-        pass_state->stencil_needs_clear ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
-    pass_state->stencil_needs_clear = false;
-    stencil_att = (VkRenderingAttachmentInfo){
-        .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
-        .imageView = pass_state->stencil_image.view,
-        .imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-        .loadOp = load_op,
-        .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
-        .clearValue = {.depthStencil = {.depth = 0.0F, .stencil = 0}},
+  }
+
+  VkDescriptorBufferInfo vert_buf_info = {
+      .buffer = ubo_ring->buf,
+      .offset = use_push_desc ? vert_off : 0,
+      .range = sizeof(*vert_ubo),
+  };
+  VkDescriptorBufferInfo frag_buf_info = {
+      .buffer = ubo_ring->buf,
+      .offset = use_push_desc ? frag_off : 0,
+      .range = frag_sz,
+  };
+  VkDescriptorType ubo_type =
+      use_push_desc ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
+  VkDescriptorImageInfo img_infos[FX_VK_MAX_SAMPLERS];
+  VkWriteDescriptorSet writes[2 + FX_VK_MAX_SAMPLERS];
+  writes[0] = (VkWriteDescriptorSet){
+      .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+      .dstSet = use_push_desc ? VK_NULL_HANDLE : ds,
+      .dstBinding = 0,
+      .descriptorCount = 1,
+      .descriptorType = ubo_type,
+      .pBufferInfo = &vert_buf_info,
+  };
+  writes[1] = (VkWriteDescriptorSet){
+      .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+      .dstSet = use_push_desc ? VK_NULL_HANDLE : ds,
+      .dstBinding = 1,
+      .descriptorCount = 1,
+      .descriptorType = ubo_type,
+      .pBufferInfo = &frag_buf_info,
+  };
+  uint32_t write_count = 2;
+  for (int i = 0; i < FX_VK_MAX_SAMPLERS; i++) {
+    struct fx_vk_image* simg =
+        (samplers != NULL && samplers[i].image != NULL && samplers[i].image->view != VK_NULL_HANDLE)
+        ? samplers[i].image
+        : &renderer->dummy_tex;
+    bool nearest = samplers != NULL && samplers[i].nearest;
+    img_infos[i] = (VkDescriptorImageInfo){
+        .sampler = nearest ? vk->sampler_nearest : vk->sampler_linear,
+        .imageView = simg->sample_view != VK_NULL_HANDLE ? simg->sample_view : simg->view,
+        .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
     };
-    if (has_depth) {
-      depth_att = (VkRenderingAttachmentInfo){
+    writes[write_count++] = (VkWriteDescriptorSet){
+        .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+        .dstSet = use_push_desc ? VK_NULL_HANDLE : ds,
+        .dstBinding = 2 + (uint32_t)i,
+        .descriptorCount = 1,
+        .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+        .pImageInfo = &img_infos[i],
+    };
+  }
+  if (!use_push_desc) {
+    vkUpdateDescriptorSets(vk->dev, write_count, writes, 0, NULL);
+  }
+
+  if (need_restart) {
+    VkRenderingAttachmentInfo depth_att = {0};
+    VkRenderingAttachmentInfo stencil_att = {0};
+    if (use_stencil) {
+      VkImageAspectFlags aspect = VK_IMAGE_ASPECT_STENCIL_BIT;
+      const bool has_depth = fx_vk_format_has_depth(pass_state->stencil_image.format);
+      if (has_depth) {
+        aspect |= VK_IMAGE_ASPECT_DEPTH_BIT;
+      }
+      if (pass_state->stencil_image.layout != VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL) {
+        fx_vk_cmd_transition_image(
+            cmd, pass_state->stencil_image.image, pass_state->stencil_image.layout,
+            VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0,
+            VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+            VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, aspect
+        );
+        pass_state->stencil_image.layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+      } else {
+        VkImageMemoryBarrier2 barrier = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+            .srcStageMask = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+            .srcAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+            .dstStageMask = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+            .dstAccessMask =
+                VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+            .oldLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+            .newLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = pass_state->stencil_image.image,
+            .subresourceRange = {
+                .aspectMask = aspect,
+                .baseMipLevel = 0,
+                .levelCount = 1,
+                .baseArrayLayer = 0,
+                .layerCount = 1,
+            },
+        };
+        VkDependencyInfo dep = {
+            .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+            .imageMemoryBarrierCount = 1,
+            .pImageMemoryBarriers = &barrier,
+        };
+        vkCmdPipelineBarrier2(cmd, &dep);
+      }
+      VkAttachmentLoadOp load_op =
+          pass_state->stencil_needs_clear ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
+      pass_state->stencil_needs_clear = false;
+      stencil_att = (VkRenderingAttachmentInfo){
           .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
           .imageView = pass_state->stencil_image.view,
           .imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-          .loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
-          .storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+          .loadOp = load_op,
+          .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+          .clearValue = {.depthStencil = {.depth = 0.0F, .stencil = 0}},
       };
+      if (has_depth) {
+        depth_att = (VkRenderingAttachmentInfo){
+            .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+            .imageView = pass_state->stencil_image.view,
+            .imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+            .loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+            .storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+        };
+      }
+    }
+
+    VkRenderingAttachmentInfo color_att = {
+        .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+        .imageView = target_img->view,
+        .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+        .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+        .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+    };
+    VkRenderingInfo render_info = {
+        .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+        .renderArea = {.offset = {0, 0}, .extent = {(uint32_t)target_img->width, (uint32_t)target_img->height}},
+        .layerCount = 1,
+        .colorAttachmentCount = 1,
+        .pColorAttachments = &color_att,
+        .pDepthAttachment =
+            (use_stencil && fx_vk_format_has_depth(pass_state->stencil_image.format)) ? &depth_att : NULL,
+        .pStencilAttachment = use_stencil ? &stencil_att : NULL,
+    };
+    vkCmdBeginRendering(cmd, &render_info);
+    if (pass_state != NULL) {
+      pass_state->rendering_active = true;
+      pass_state->rendering_target = target_img->image;
+      pass_state->rendering_stencil = active_stencil;
+      pass_state->rendering_w = target_img->width;
+      pass_state->rendering_h = target_img->height;
     }
   }
-
-  VkRenderingAttachmentInfo color_att = {
-      .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
-      .imageView = target_img->view,
-      .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-      .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
-      .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
-  };
-  VkRenderingInfo render_info = {
-      .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
-      .renderArea = {.offset = {0, 0}, .extent = {(uint32_t)target_img->width, (uint32_t)target_img->height}},
-      .layerCount = 1,
-      .colorAttachmentCount = 1,
-      .pColorAttachments = &color_att,
-      .pDepthAttachment = (use_stencil && fx_vk_format_has_depth(pass_state->stencil_image.format)) ? &depth_att : NULL,
-      .pStencilAttachment = use_stencil ? &stencil_att : NULL,
-  };
-  vkCmdBeginRendering(cmd, &render_info);
 
   int vp_w = (pass_state != NULL && pass_state->viewport_w > 0) ? pass_state->viewport_w : target_img->width;
   int vp_h = (pass_state != NULL && pass_state->viewport_h > 0) ? pass_state->viewport_h : target_img->height;
@@ -793,9 +1530,42 @@ static bool vk_draw_quad_pipeline(
       .maxDepth = 1.0F,
   };
   vkCmdSetViewport(cmd, 0, 1, &vp);
+  if (use_stencil && (!pass_state->stencil_state_valid || pass_state->last_stencil_mode != pass_state->stencil_mode)) {
+    vkCmdSetStencilTestEnable(cmd, VK_TRUE);
+    if (pass_state->stencil_mode == FX_VK_STENCIL_WRITE) {
+      vkCmdSetStencilOp(
+          cmd, VK_STENCIL_FACE_FRONT_AND_BACK, VK_STENCIL_OP_KEEP, VK_STENCIL_OP_REPLACE, VK_STENCIL_OP_KEEP,
+          VK_COMPARE_OP_ALWAYS
+      );
+      vkCmdSetStencilCompareMask(cmd, VK_STENCIL_FACE_FRONT_AND_BACK, 0xFF);
+      vkCmdSetStencilWriteMask(cmd, VK_STENCIL_FACE_FRONT_AND_BACK, 0xFF);
+      vkCmdSetStencilReference(cmd, VK_STENCIL_FACE_FRONT_AND_BACK, 1);
+    } else {
+      vkCmdSetStencilOp(
+          cmd, VK_STENCIL_FACE_FRONT_AND_BACK, VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP,
+          VK_COMPARE_OP_EQUAL
+      );
+      vkCmdSetStencilCompareMask(cmd, VK_STENCIL_FACE_FRONT_AND_BACK, 0xFF);
+      vkCmdSetStencilWriteMask(cmd, VK_STENCIL_FACE_FRONT_AND_BACK, 0);
+      vkCmdSetStencilReference(cmd, VK_STENCIL_FACE_FRONT_AND_BACK, 1);
+    }
+    pass_state->last_stencil_mode = pass_state->stencil_mode;
+    pass_state->stencil_state_valid = true;
+  } else if (!use_stencil && pass_state != NULL) {
+    pass_state->stencil_state_valid = false;
+  }
+  if (shader != NULL && !vk_pin_effect_shader(renderer->active_slot, shader)) {
+    pass_state->failed = true;
+    return false;
+  }
   vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
-  uint32_t dyn_offsets[2] = {vert_off, frag_off};
-  vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk->pipe_layout, 0, 1, &ds, 2, dyn_offsets);
+  fx_vk_cmd_set_blend_state(vk, cmd, blend, use_stencil && pass_state->stencil_mode == FX_VK_STENCIL_WRITE);
+  if (use_push_desc) {
+    vk->procs.cmd_push_descriptor_set(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk->pipe_layout, 0, write_count, writes);
+  } else {
+    uint32_t dyn_offsets[2] = {vert_off, frag_off};
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk->pipe_layout, 0, 1, &ds, 2, dyn_offsets);
+  }
 
   for (int i = 0; i < rects_len; i++) {
     const pixman_box32_t* r = &rects[i];
@@ -810,7 +1580,9 @@ static bool vk_draw_quad_pipeline(
     vkCmdDraw(cmd, 4, 1, 0, 0);
   }
 
-  vkCmdEndRendering(cmd);
+  if (pass_state == NULL) {
+    vkCmdEndRendering(cmd);
+  }
   pixman_region32_fini(&region);
   return true;
 
@@ -832,17 +1604,21 @@ static bool vk_draw_quad(
     return false;
   }
   VkPipeline pipeline;
-  if (pass_state != NULL && pass_state->stencil_mode != FX_VK_STENCIL_NONE && pass_state->has_stencil_image
+  if (pass_state != NULL
+      && pass_state->stencil_mode != FX_VK_STENCIL_NONE
+      && pass_state->has_stencil_image
       && pass_state->stencil_image.width == target_img->width
       && pass_state->stencil_image.height == target_img->height) {
     pipeline = fx_vk_shaders_get_pipeline_stencil(
-        &renderer->shaders, shader_id, target_img->format, blend,
-        pass_state->stencil_mode, pass_state->stencil_image.format
+        &renderer->shaders, shader_id, target_img->format, blend, pass_state->stencil_mode,
+        pass_state->stencil_image.format
     );
   } else {
     pipeline = fx_vk_shaders_get_pipeline(&renderer->shaders, shader_id, target_img->format, blend);
   }
-  return vk_draw_quad_pipeline(pass, target_img, pipeline, vert_ubo, frag_ubo, frag_ubo_size, samplers, box, clip);
+  return vk_draw_quad_pipeline(
+      pass, target_img, pipeline, blend, NULL, vert_ubo, frag_ubo, frag_ubo_size, samplers, box, clip
+  );
 }
 
 struct fx_render_texture_options fx_render_texture_options_default(const struct wlr_render_texture_options* base) {
@@ -995,8 +1771,7 @@ ensure_offscreen_buffer(struct fx_render_pass* pass, struct fx_framebuffer** slo
   return ensure_offscreen_buffer_size(pass, slot, alpha, fb_width(pass->buffer), fb_height(pass->buffer));
 }
 
-static struct fx_framebuffer*
-acquire_scratch_buffer(struct fx_render_pass* pass, bool alpha, int width, int height) {
+static struct fx_framebuffer* acquire_scratch_buffer(struct fx_render_pass* pass, bool alpha, int width, int height) {
   struct fx_offscreen_buffers* fbos = pass->fx_offscreen_buffers;
   if (fbos == NULL) {
     pass->animation_failed = true;
@@ -1362,6 +2137,8 @@ static bool render_pass_submit(struct wlr_render_pass* wlr_pass) {
   struct fx_renderer* renderer = pass->buffer->renderer;
   struct fx_vk_device* vk = renderer->vk;
   struct fx_render_timer* timer = pass->timer;
+  struct fx_vk_pass_state* state = pass->vk_state;
+  struct fx_vk_frame_slot* slot = state->slot;
   bool ok = false;
 
   TRACY_ZONE_START;
@@ -1386,14 +2163,27 @@ static bool render_pass_submit(struct wlr_render_pass* wlr_pass) {
   }
 
   if (pass->output_buffer->image.image != VK_NULL_HANDLE) {
+    vk_pass_end_rendering(pass);
+    if (pass->vk_state->failed) {
+      goto out;
+    }
     fx_vk_image_release_foreign(&pass->output_buffer->image, (VkCommandBuffer)pass->vk_cmd);
   }
 
-  const bool want_sync =
-      (pass->signal_timeline != NULL || pass->implicit_sync_target) && vk->procs.get_semaphore_fd != NULL;
+  const bool target_is_external_dmabuf = pass->output_buffer != NULL
+      && pass->output_buffer->buffer != NULL
+      && !pass->output_buffer->owned
+      && pass->output_buffer->image.is_external
+      && !pass->output_buffer->readback;
+  const bool want_implicit_sync = target_is_external_dmabuf
+      && (pass->implicit_sync_target || (pass->output_target && pass->signal_timeline == NULL));
+  const bool force_sync = pass->output_buffer != NULL && pass->output_buffer->readback;
+  const bool want_source_sync = slot != NULL && !force_sync && state->external_sampled_count > 0;
+  const bool want_sync = (pass->signal_timeline != NULL || want_implicit_sync || want_source_sync)
+      && vk->procs.get_semaphore_fd != NULL;
   int sync_fd = -1;
   TRACY_GPU_ZONE_END;
-  if (!vk_pass_submit_cmd(pass, want_sync, &sync_fd)) {
+  if (!vk_pass_submit_cmd(pass, want_sync, force_sync, &sync_fd)) {
     if (sync_fd >= 0) {
       close(sync_fd);
     }
@@ -1411,27 +2201,47 @@ static bool render_pass_submit(struct wlr_render_pass* wlr_pass) {
     goto out;
   }
 
-  if (pass->signal_timeline != NULL) {
-    bool imported = false;
+  // Implicit producers can reuse their buffers after the compositor releases them.
+  if (want_source_sync && slot->in_flight && !vk_pass_fence_external_samples(state, sync_fd)
+      && !fx_renderer_frame_slot_wait_and_reset(renderer, slot)) {
     if (sync_fd >= 0) {
-      imported = wlr_drm_syncobj_timeline_import_sync_file(pass->signal_timeline, pass->signal_point, sync_fd);
+      close(sync_fd);
     }
-    if (!imported) {
-      wlr_drm_syncobj_timeline_signal(pass->signal_timeline, pass->signal_point);
-    }
+    goto out;
   }
-  if (pass->implicit_sync_target && sync_fd >= 0 && pass->output_buffer != NULL && pass->output_buffer->buffer != NULL) {
-    struct wlr_dmabuf_attributes dmabuf = {0};
-    if (wlr_buffer_get_dmabuf(pass->output_buffer->buffer, &dmabuf)) {
-      struct dma_buf_import_sync_file import_args = {
-          .flags = DMA_BUF_SYNC_WRITE,
-          .fd = sync_fd,
-      };
-      for (int i = 0; i < dmabuf.n_planes; i++) {
-        if (dmabuf.fd[i] >= 0) {
-          ioctl(dmabuf.fd[i], DMA_BUF_IOCTL_IMPORT_SYNC_FILE, &import_args);
+
+  bool sync_exported = false;
+  if (pass->signal_timeline != NULL) {
+    if (sync_fd >= 0) {
+      sync_exported = wlr_drm_syncobj_timeline_import_sync_file(pass->signal_timeline, pass->signal_point, sync_fd);
+    }
+    if (!sync_exported) {
+      if (slot != NULL && slot->in_flight) {
+        if (!fx_renderer_frame_slot_wait_and_reset(renderer, slot)) {
+          if (sync_fd >= 0) {
+            close(sync_fd);
+          }
+          goto out;
         }
       }
+      if (!wlr_drm_syncobj_timeline_signal(pass->signal_timeline, pass->signal_point)) {
+        wlr_log(WLR_ERROR, "Failed to signal Vulkan render pass timeline");
+        if (sync_fd >= 0) {
+          close(sync_fd);
+        }
+        goto out;
+      }
+      sync_exported = true;
+    }
+  } else if (want_implicit_sync) {
+    sync_exported = vk_pass_import_dmabuf_fence(pass->output_buffer->buffer, sync_fd, DMA_BUF_SYNC_WRITE);
+  }
+  if (!sync_exported && slot != NULL && slot->in_flight) {
+    if (!fx_renderer_frame_slot_wait_and_reset(renderer, slot)) {
+      if (sync_fd >= 0) {
+        close(sync_fd);
+      }
+      goto out;
     }
   }
   if (sync_fd >= 0) {
@@ -1442,28 +2252,44 @@ static bool render_pass_submit(struct wlr_render_pass* wlr_pass) {
 
 out:
   TRACY_GPU_ZONE_END;
-  struct fx_vk_pass_state* state = pass->vk_state;
-  if (pass->vk_cmd != NULL) {
-    VkCommandBuffer cmd = (VkCommandBuffer)pass->vk_cmd;
-    vk->active_cmd = state->prev_active_cmd;
-    vk->layout_updates = state->prev_layout_updates;
-    TRACY_GPU_CONTEXT_FINISH_BATCH(renderer, cmd, false);
-    vkFreeCommandBuffers(vk->dev, vk->cmd_pool, 1, &cmd);
-    fx_vk_image_finish_layout_updates(&state->layout_updates, false);
-    pass->vk_cmd = NULL;
+  if (slot != NULL && renderer->active_slot == slot) {
+    renderer->active_slot = NULL;
   }
+  VkCommandBuffer cmd = (VkCommandBuffer)pass->vk_cmd;
+  vk->active_cmd = state->prev_active_cmd;
+  vk->layout_updates = state->prev_layout_updates;
+  renderer->active_pass_state = state->prev_pass_state;
+  TRACY_GPU_CONTEXT_FINISH_BATCH(renderer, cmd, false);
+  if (slot == NULL) {
+    vkFreeCommandBuffers(vk->dev, vk->cmd_pool, 1, &cmd);
+  } else if (!slot->in_flight) {
+    vkResetCommandBuffer(cmd, 0);
+  }
+  fx_vk_image_finish_layout_updates(&state->layout_updates, false);
+  vk_pass_unlock_external_samples(state);
+  pass->vk_cmd = NULL;
   TRACY_GPU_ZONE_COLLECT(renderer);
   if (state != NULL) {
     vk_pass_destroy_wait_sems(vk, state);
-    if (state->desc_set_count > 0) {
+    if (slot == NULL && state->desc_set_count > 0) {
       vkFreeDescriptorSets(vk->dev, vk->desc_pool, (uint32_t)state->desc_set_count, state->desc_sets);
     }
     if (state->has_audio_image) {
-      fx_vk_image_destroy(&state->audio_image);
+      if (slot != NULL && slot->in_flight) {
+        fx_renderer_retire_image(renderer, slot, &state->audio_image);
+      } else {
+        fx_vk_image_destroy(&state->audio_image);
+      }
     }
     if (state->has_stencil_image) {
-      fx_vk_image_destroy(&state->stencil_image);
+      if (slot != NULL && slot->in_flight) {
+        fx_renderer_retire_image(renderer, slot, &state->stencil_image);
+      } else {
+        fx_vk_image_destroy(&state->stencil_image);
+      }
     }
+    free(state->written_images);
+    free(state->read_images);
     free(state->external_sampled);
     free(state->wait_sems);
     free(state->desc_sets);
@@ -1600,7 +2426,7 @@ static bool push_capture(struct fx_render_pass* pass, const struct wlr_box* box,
   pass->buffer = target;
   pass->suppress_updated = true;
   matrix_projection(pass->projection_matrix, width, height, WL_OUTPUT_TRANSFORM_FLIPPED_180);
-  vk_clear_image((VkCommandBuffer)pass->vk_cmd, &target->image, 0.0F, 0.0F, 0.0F, 0.0F);
+  vk_clear_image(pass, &target->image, 0.0F, 0.0F, 0.0F, 0.0F);
   return true;
 }
 
@@ -1661,9 +2487,7 @@ struct wlr_box fx_effect_composite_drawn_box(const struct wlr_box* box, const st
 
 static void write_std140_mat3(uint8_t* dst, const float m[9]) {
   float cols[12] = {
-      m[0], m[1], m[2], 0.0F,
-      m[3], m[4], m[5], 0.0F,
-      m[6], m[7], m[8], 0.0F,
+      m[0], m[1], m[2], 0.0F, m[3], m[4], m[5], 0.0F, m[6], m[7], m[8], 0.0F,
   };
   memcpy(dst, cols, sizeof(cols));
 }
@@ -1710,12 +2534,48 @@ static void draw_animation_texture_to(
           rgba[i * 4 + 2] = v;
           rgba[i * 4 + 3] = 255;
         }
-        if (!vk_pass_flush_and_rebegin(pass)) {
-          pass->animation_failed = true;
-          TRACY_BOTH_ZONES_END;
-          return;
+        struct fx_vk_ubo_ring* ubo_ring = vk_pass_ubo_ring(pass);
+        uint32_t staging_off = fx_vk_ubo_ring_push(ubo_ring, rgba, sizeof(rgba));
+        if (staging_off == UINT32_MAX) {
+          if (!vk_pass_flush_and_rebegin(pass)) {
+            pass->animation_failed = true;
+            TRACY_BOTH_ZONES_END;
+            return;
+          }
+          staging_off = fx_vk_ubo_ring_push(ubo_ring, rgba, sizeof(rgba));
+          if (staging_off == UINT32_MAX) {
+            pass->animation_failed = true;
+            TRACY_BOTH_ZONES_END;
+            return;
+          }
         }
-        fx_vk_image_upload_shm(&state->audio_image, rgba, FX_AUDIO_BANDS * 4, 0, 0, FX_AUDIO_BANDS, 1);
+        VkCommandBuffer cmd = (VkCommandBuffer)pass->vk_cmd;
+        vk_pass_end_rendering(pass);
+        fx_vk_image_transition(
+            &state->audio_image, cmd, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, state->audio_image.last_stage,
+            state->audio_image.last_access, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT
+        );
+        VkBufferImageCopy region = {
+            .bufferOffset = staging_off,
+            .bufferRowLength = 0,
+            .bufferImageHeight = 0,
+            .imageSubresource =
+                {
+                    .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+                    .mipLevel = 0,
+                    .baseArrayLayer = 0,
+                    .layerCount = 1,
+                },
+            .imageOffset = {0, 0, 0},
+            .imageExtent = {FX_AUDIO_BANDS, 1, 1},
+        };
+        vkCmdCopyBufferToImage(
+            cmd, ubo_ring->buf, state->audio_image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region
+        );
+        fx_vk_image_transition(
+            &state->audio_image, cmd, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+            VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT
+        );
         audio_img = &state->audio_image;
       }
     }
@@ -1771,10 +2631,7 @@ static void draw_animation_texture_to(
   }
   if (shader->kind == FX_EFFECT_BORDER || shader->kind == FX_EFFECT_WINDOW || shader->kind == FX_EFFECT_CURSOR) {
     struct fx_uniform shape = {
-        .name = "umbriel_corner_shape",
-        .type = FX_UNIFORM_INT,
-        .count = 1,
-        .ints = {(int)renderer->corner_shape}
+        .name = "umbriel_corner_shape", .type = FX_UNIFORM_INT, .count = 1, .ints = {(int)renderer->corner_shape}
     };
     fx_effect_shader_bind_uniform(shader, &shape);
   }
@@ -1813,8 +2670,7 @@ static void draw_animation_texture_to(
   write_std140_mat3(shader->ubo_data + 16, sample_matrix);
 
   struct wlr_texture* incoming = pass->workspace_incoming != NULL ? pass->workspace_incoming : wlr_texture;
-  struct wlr_texture* raw =
-      (material != NULL && material->raw_texture != NULL) ? material->raw_texture : wlr_texture;
+  struct wlr_texture* raw = (material != NULL && material->raw_texture != NULL) ? material->raw_texture : wlr_texture;
   struct wlr_texture* blurred = blurred_texture != NULL ? blurred_texture : raw;
   if (previous_texture == NULL || previous_source_box == NULL) {
     previous_texture = wlr_texture;
@@ -1895,11 +2751,10 @@ static void draw_animation_texture_to(
     render_pass_mark_updated(pass, box, clip);
   }
 
-  VkPipeline pipeline = fx_effect_shader_get_pipeline(
-      shader, target_img->format, blend ? FX_VK_BLEND_PREMULTIPLIED : FX_VK_BLEND_NONE
-  );
+  enum fx_vk_blend_mode blend_mode = blend ? FX_VK_BLEND_PREMULTIPLIED : FX_VK_BLEND_NONE;
+  VkPipeline pipeline = fx_effect_shader_get_pipeline(shader, target_img->format, blend_mode);
   vk_draw_quad_pipeline(
-      pass, target_img, pipeline, &vert, shader->ubo_data, shader->ubo_size, samplers, box, clip
+      pass, target_img, pipeline, blend_mode, shader, &vert, shader->ubo_data, shader->ubo_size, samplers, box, clip
   );
   TRACY_BOTH_ZONES_END;
 }
@@ -1928,9 +2783,13 @@ static struct wlr_texture* pop_animation_capture_fb(struct fx_render_pass* pass,
   }
   struct fx_framebuffer* fb = pass->animation_buffers[pass->animation_depth];
   pass->animation_buffers[pass->animation_depth] = NULL;
+  vk_pass_flush_quad_batch(pass);
   if (out_fb != NULL) {
     *out_fb = fb;
   } else {
+    if (pass->vk_state != NULL && pass->vk_state->quad_batch_target == &fb->image) {
+      pass->vk_state->quad_batch_target = NULL;
+    }
     fx_scratch_release(pass->fx_offscreen_buffers, fb);
   }
   pass->buffer = pass->animation_parents[pass->animation_depth];
@@ -1951,9 +2810,7 @@ void fx_render_pass_cancel_isolation(struct fx_render_pass* pass) {
   pass->isolation_content = false;
 }
 
-void fx_render_pass_end_capture(
-    struct fx_render_pass* pass, const struct wlr_box* box, const pixman_region32_t* clip
-) {
+void fx_render_pass_end_capture(struct fx_render_pass* pass, const struct wlr_box* box, const pixman_region32_t* clip) {
   struct wlr_texture* texture = pop_animation_capture(pass);
   const struct fx_render_texture_options options = {
       .base = {
@@ -1970,8 +2827,8 @@ void fx_render_pass_end_capture(
 }
 
 static bool light_target_init(struct fx_vk_device* vk, struct fx_vk_image* img, int width, int height, uint32_t* fmt) {
-  const VkImageUsageFlags usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT
-      | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+  const VkImageUsageFlags usage =
+      VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
   if (fx_vk_image_create_2d(vk, width, height, *fmt, usage, img)) {
     return true;
   }
@@ -1991,9 +2848,16 @@ static void light_cache_forget(struct fx_effect_light_cache* cache) {
 }
 
 static void light_cache_release(struct fx_effect_light_cache* cache) {
-  fx_vk_image_destroy(&cache->emission_image);
-  for (int i = 0; i <= FX_LIGHT_LEVELS; i++) {
-    fx_vk_image_destroy(&cache->images[i]);
+  if (cache->renderer != NULL) {
+    fx_renderer_retire_image(cache->renderer, NULL, &cache->emission_image);
+    for (int i = 0; i <= FX_LIGHT_LEVELS; i++) {
+      fx_renderer_retire_image(cache->renderer, NULL, &cache->images[i]);
+    }
+  } else {
+    fx_vk_image_destroy(&cache->emission_image);
+    for (int i = 0; i <= FX_LIGHT_LEVELS; i++) {
+      fx_vk_image_destroy(&cache->images[i]);
+    }
   }
   light_cache_forget(cache);
 }
@@ -2129,15 +2993,11 @@ static void emit_light(
   const float scale = animation_box_scale(box, logical_box);
   const float spread_px = light->spread * scale;
   const int margin = (int)ceilf(ceilf(light->spread * 2 + 8) * scale);
-  if (pass->vk_cmd != NULL && !vk_pass_flush_and_rebegin(pass)) {
-    pass->animation_failed = true;
-    return;
-  }
   if (!light_cache_prepare(cache, box->width, box->height, margin, spread_px)) {
     return;
   }
   // 1. Program into the emission texture, unblended, no history write.
-  vk_clear_image((VkCommandBuffer)pass->vk_cmd, &cache->emission_image, 0.0F, 0.0F, 0.0F, 0.0F);
+  vk_clear_image(pass, &cache->emission_image, 0.0F, 0.0F, 0.0F, 0.0F);
   float projection[9];
   matrix_projection(projection, box->width, box->height, WL_OUTPUT_TRANSFORM_FLIPPED_180);
   const struct wlr_box local = {.width = box->width, .height = box->height};
@@ -2147,7 +3007,7 @@ static void emit_light(
       composite->audio, composite->transform, NULL, previous_texture, previous_box, projection, false, false, NULL, NULL
   );
   // 2. Threshold into level 0 (half resolution, margin around).
-  vk_clear_image((VkCommandBuffer)pass->vk_cmd, &cache->images[0], 0.0F, 0.0F, 0.0F, 0.0F);
+  vk_clear_image(pass, &cache->images[0], 0.0F, 0.0F, 0.0F, 0.0F);
   const float full_w = box->width + 2.0F * margin, full_h = box->height + 2.0F * margin;
   float level_projection[9];
   matrix_projection(level_projection, cache->widths[0], cache->heights[0], WL_OUTPUT_TRANSFORM_FLIPPED_180);
@@ -2312,7 +3172,7 @@ static void effect_composite(
         wlr_texture_destroy(result_texture);
         goto fallback;
       }
-      vk_clear_image((VkCommandBuffer)pass->vk_cmd, &result->image, 0.0F, 0.0F, 0.0F, 0.0F);
+      vk_clear_image(pass, &result->image, 0.0F, 0.0F, 0.0F, 0.0F);
       float history_projection[9];
       matrix_projection(history_projection, box->width, box->height, WL_OUTPUT_TRANSFORM_FLIPPED_180);
       const struct wlr_box history_box = {
@@ -2389,8 +3249,7 @@ fallback:
 // Looks the entry up without creating it or adopting `renderer`.
 static struct fx_animation_output_history* effect_cache_lookup(
     struct fx_animation_history* history, struct wlr_output* output, struct fx_renderer* renderer, unsigned role,
-    const struct fx_effect_cache_key* key, const struct fx_effect_light_cache* light,
-    const struct fx_render_pass* pass
+    const struct fx_effect_cache_key* key, const struct fx_effect_light_cache* light, const struct fx_render_pass* pass
 ) {
   if (history == NULL || output == NULL || key == NULL) {
     return NULL;
@@ -2424,8 +3283,7 @@ static struct fx_animation_output_history* effect_cache_lookup(
 
 bool fx_effect_cache_matches(
     struct fx_animation_history* history, struct wlr_output* output, struct fx_renderer* renderer, unsigned role,
-    const struct fx_effect_cache_key* key, const struct fx_effect_light_cache* light,
-    const struct fx_render_pass* pass
+    const struct fx_effect_cache_key* key, const struct fx_effect_light_cache* light, const struct fx_render_pass* pass
 ) {
   return effect_cache_lookup(history, output, renderer, role, key, light, pass) != NULL;
 }
@@ -2590,8 +3448,7 @@ void fx_render_pass_effect_in_place(struct fx_render_pass* pass, const struct fx
   }
   // Sampled from a copy: a program may read any texel of its rectangle while
   // writing others, which GL forbids on the bound target.
-  struct fx_framebuffer* source =
-      acquire_scratch_buffer(pass, true, fb_width(pass->buffer), fb_height(pass->buffer));
+  struct fx_framebuffer* source = acquire_scratch_buffer(pass, true, fb_width(pass->buffer), fb_height(pass->buffer));
   if (source == NULL) {
     return;
   }
@@ -3103,7 +3960,11 @@ static bool upload_icc_lut_texture(
 void fx_lut_texture_destroy(struct fx_lut_texture* lut) {
   wl_list_remove(&lut->link);
   wlr_addon_finish(&lut->addon);
-  fx_vk_image_destroy(&lut->image);
+  if (lut->renderer != NULL) {
+    fx_renderer_retire_image(lut->renderer, NULL, &lut->image);
+  } else {
+    fx_vk_image_destroy(&lut->image);
+  }
   free(lut);
 }
 
@@ -3378,8 +4239,7 @@ static void init_blur_damage_region(
 // plus already rendered siblings in every enclosing capture, not transparent
 // scratch storage. Build that view without applying the pending parent effects.
 static struct fx_framebuffer* animation_backdrop(
-    struct fx_render_pass* pass, const struct fx_render_blur_pass_options* fx_options, int padding,
-    bool* out_leased
+    struct fx_render_pass* pass, const struct fx_render_blur_pass_options* fx_options, int padding, bool* out_leased
 ) {
   *out_leased = false;
   if (pass->animation_depth == 0) {
@@ -3396,8 +4256,7 @@ static struct fx_framebuffer* animation_backdrop(
     return pass->animation_parents[0];
   }
   struct fx_framebuffer* saved = pass->buffer;
-  struct fx_framebuffer* target =
-      acquire_scratch_buffer(pass, true, fb_width(pass->buffer), fb_height(pass->buffer));
+  struct fx_framebuffer* target = acquire_scratch_buffer(pass, true, fb_width(pass->buffer), fb_height(pass->buffer));
   if (target == NULL) {
     return saved;
   }
@@ -3484,7 +4343,7 @@ void fx_render_pass_add_rect(struct fx_render_pass* pass, const struct fx_render
   TRACY_BOTH_ZONES_START(pass->buffer->renderer);
   if (use_fast_clear) {
     render_pass_mark_updated(pass, &box, NULL);
-    vk_clear_image((VkCommandBuffer)pass->vk_cmd, &pass->buffer->image, color->r, color->g, color->b, color->a);
+    vk_clear_image(pass, &pass->buffer->image, color->r, color->g, color->b, color->a);
   } else {
     const struct wlr_box* clipped_region_box = &fx_options->clipped_region.area;
     const struct fx_corner_fradii* clipped_region_corners = &fx_options->clipped_region.corners;
@@ -3503,35 +4362,36 @@ void fx_render_pass_add_rect(struct fx_render_pass* pass, const struct fx_render
     struct vk_vert_ubo vert = {0};
     make_proj_mat4(vert.proj, pass->projection_matrix, &box);
 
-    struct vk_quad_frag_ubo frag = {
-        .color = {color->r, color->g, color->b, color->a},
-    };
-    if (should_clip) {
-      frag.clip_size[0] = (float)clipped_region_box->width;
-      frag.clip_size[1] = (float)clipped_region_box->height;
-      frag.clip_inside = fx_options->clipped_region.inside ? 1 : 0;
-      frag.clip_position[0] = (float)clipped_region_box->x;
-      frag.clip_position[1] = (float)clipped_region_box->y;
-      frag.clip_radius_top_left = clipped_region_corners->top_left;
-      frag.clip_radius_top_right = clipped_region_corners->top_right;
-      frag.clip_radius_bottom_left = clipped_region_corners->bottom_left;
-      frag.clip_radius_bottom_right = clipped_region_corners->bottom_right;
-      frag.umbriel_corner_shape = (int32_t)renderer->corner_shape;
-    }
+    if (!should_clip) {
+      const float quad_color[4] = {color->r, color->g, color->b, color->a};
+      vk_queue_solid_quad(
+          pass, &pass->buffer->image, vk_blend_from_wlr(blend_mode), vert.proj, quad_color, &box, &clip_region
+      );
+    } else {
+      struct vk_quad_frag_ubo frag = {
+          .color = {color->r, color->g, color->b, color->a},
+          .clip_size = {(float)clipped_region_box->width, (float)clipped_region_box->height},
+          .clip_position = {(float)clipped_region_box->x, (float)clipped_region_box->y},
+          .clip_radius_top_left = clipped_region_corners->top_left,
+          .clip_radius_top_right = clipped_region_corners->top_right,
+          .clip_radius_bottom_left = clipped_region_corners->bottom_left,
+          .clip_radius_bottom_right = clipped_region_corners->bottom_right,
+          .clip_inside = fx_options->clipped_region.inside ? 1 : 0,
+          .umbriel_corner_shape = (int32_t)renderer->corner_shape,
+      };
 
-    vk_draw_quad(
-        pass, &pass->buffer->image, should_clip ? FX_VK_SHADER_QUAD_CLIP : FX_VK_SHADER_QUAD,
-        vk_blend_from_wlr(blend_mode), &vert, &frag, sizeof(frag), NULL, &box, &clip_region
-    );
+      vk_draw_quad(
+          pass, &pass->buffer->image, FX_VK_SHADER_QUAD_CLIP, vk_blend_from_wlr(blend_mode), &vert, &frag, sizeof(frag),
+          NULL, &box, &clip_region
+      );
+    }
 
     pixman_region32_fini(&clip_region);
   }
   TRACY_BOTH_ZONES_END;
 }
 
-void fx_render_pass_add_rect_grad(
-    struct fx_render_pass* pass, const struct fx_render_rect_grad_options* fx_options
-) {
+void fx_render_pass_add_rect_grad(struct fx_render_pass* pass, const struct fx_render_rect_grad_options* fx_options) {
   const struct wlr_render_rect_options* options = &fx_options->base;
 
   struct wlr_box box;
@@ -3757,9 +4617,7 @@ void fx_render_pass_add_rounded_rect_grad(
   TRACY_BOTH_ZONES_END;
 }
 
-void fx_render_pass_add_box_shadow(
-    struct fx_render_pass* pass, const struct fx_render_box_shadow_options* options
-) {
+void fx_render_pass_add_box_shadow(struct fx_render_pass* pass, const struct fx_render_box_shadow_options* options) {
   struct fx_renderer* renderer = pass->buffer->renderer;
 
   struct wlr_box box = options->box;
@@ -3805,14 +4663,16 @@ void fx_render_pass_add_box_shadow(
 
   struct vk_box_shadow_frag_ubo frag = {
       .color = {color->r, color->g, color->b, color->a},
-      .position = {
-          has_cutout ? (float)(shader_clip.x + options->offset_x) : box.x + options->blur_sigma,
-          has_cutout ? (float)(shader_clip.y + options->offset_y) : box.y + options->blur_sigma,
-      },
-      .size = {
-          has_cutout ? (float)shader_clip.width : box.width - 2 * options->blur_sigma,
-          has_cutout ? (float)shader_clip.height : box.height - 2 * options->blur_sigma,
-      },
+      .position =
+          {
+              has_cutout ? (float)(shader_clip.x + options->offset_x) : box.x + options->blur_sigma,
+              has_cutout ? (float)(shader_clip.y + options->offset_y) : box.y + options->blur_sigma,
+          },
+      .size =
+          {
+              has_cutout ? (float)shader_clip.width : box.width - 2 * options->blur_sigma,
+              has_cutout ? (float)shader_clip.height : box.height - 2 * options->blur_sigma,
+          },
       .clip_position = {(float)shader_clip.x, (float)shader_clip.y},
       .clip_size = {(float)shader_clip.width, (float)shader_clip.height},
       .clip_radius_top_left = clipped_region_corners.top_left,
@@ -3851,6 +4711,7 @@ static struct temp_viewport temp_viewport_begin(struct fx_render_pass* pass, int
       .prev_viewport_h = state != NULL ? state->viewport_h : 0,
   };
   if (width != vp.saved_w || height != vp.saved_h) {
+    vk_pass_flush_quad_batch(pass);
     vp.active = true;
     memcpy(vp.saved_projection, pass->projection_matrix, sizeof(vp.saved_projection));
     matrix_projection(pass->projection_matrix, width, height, WL_OUTPUT_TRANSFORM_FLIPPED_180);
@@ -3866,12 +4727,127 @@ static void temp_viewport_end(struct fx_render_pass* pass, const struct temp_vie
   if (!vp->active) {
     return;
   }
+  vk_pass_flush_quad_batch(pass);
   memcpy(pass->projection_matrix, vp->saved_projection, sizeof(vp->saved_projection));
   struct fx_vk_pass_state* state = pass->vk_state;
   if (state != NULL) {
     state->viewport_w = vp->prev_viewport_w;
     state->viewport_h = vp->prev_viewport_h;
   }
+}
+
+struct vk_blur_comp_push {
+  float sample_bounds[4];
+  float halfpixel[2];
+  float uv_scale[2];
+  float radius;
+  int32_t mode;
+  int32_t dst_width;
+  int32_t dst_height;
+};
+
+static bool vk_dispatch_blur_compute(
+    struct fx_render_pass* pass, struct fx_vk_image* src_img, struct fx_vk_image* dst_img,
+    const struct vk_blur_comp_push* push
+) {
+  struct fx_renderer* renderer = pass->buffer->renderer;
+  struct fx_vk_device* vk = renderer->vk;
+  VkCommandBuffer cmd = (VkCommandBuffer)pass->vk_cmd;
+  VkPipeline pipe = renderer->shaders.blur_comp_pipeline;
+  if (cmd == VK_NULL_HANDLE
+      || pipe == VK_NULL_HANDLE
+      || src_img == NULL
+      || dst_img == NULL
+      || src_img->image == VK_NULL_HANDLE
+      || dst_img->image == VK_NULL_HANDLE
+      || !dst_img->has_storage
+      || push->dst_width <= 0
+      || push->dst_height <= 0) {
+    return false;
+  }
+
+  vk_pass_end_rendering(pass);
+  struct fx_vk_pass_state* pass_state = pass->vk_state;
+  if (pass_state->failed) {
+    return false;
+  }
+
+  const bool use_push_desc = vk->has_push_descriptor;
+  VkDescriptorSet ds = VK_NULL_HANDLE;
+  if (!use_push_desc) {
+    ds = vk_pass_alloc_desc_set_layout(pass, vk->blur_comp_desc_layout);
+    if (ds == VK_NULL_HANDLE) {
+      return false;
+    }
+  }
+
+  if (pass_state != NULL) {
+    vk_pass_track_image(
+        &pass_state->written_images, &pass_state->written_image_count, &pass_state->written_image_cap, dst_img
+    );
+    if (!vk_pass_track_external_sampled(pass_state, src_img)) {
+      wlr_log_errno(WLR_ERROR, "Failed to track a Vulkan blur image");
+      pass_state->failed = true;
+      return false;
+    }
+    vk_pass_track_image(&pass_state->read_images, &pass_state->read_image_count, &pass_state->read_image_cap, src_img);
+  }
+
+  if (src_img->layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+      || src_img->foreign_owned
+      || (src_img->last_stage & VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT) == 0) {
+    fx_vk_image_transition(
+        src_img, cmd, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, src_img->last_stage, src_img->last_access,
+        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+        VK_ACCESS_2_SHADER_SAMPLED_READ_BIT
+    );
+  }
+  fx_vk_image_transition(
+      dst_img, cmd, VK_IMAGE_LAYOUT_GENERAL, dst_img->last_stage, dst_img->last_access,
+      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT
+  );
+
+  VkDescriptorImageInfo src_info = {
+      .sampler = vk->sampler_linear,
+      .imageView = src_img->sample_view != VK_NULL_HANDLE ? src_img->sample_view : src_img->view,
+      .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+  };
+  VkDescriptorImageInfo dst_info = {
+      .imageView = dst_img->view,
+      .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+  };
+  VkWriteDescriptorSet writes[2] = {
+      {
+          .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+          .dstSet = ds,
+          .dstBinding = 0,
+          .descriptorCount = 1,
+          .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+          .pImageInfo = &src_info,
+      },
+      {
+          .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+          .dstSet = ds,
+          .dstBinding = 1,
+          .descriptorCount = 1,
+          .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+          .pImageInfo = &dst_info,
+      },
+  };
+
+  vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+  if (use_push_desc) {
+    vk->procs.cmd_push_descriptor_set(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, vk->blur_comp_pipe_layout, 0, 2, writes);
+  } else {
+    vkUpdateDescriptorSets(vk->dev, 2, writes, 0, NULL);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, vk->blur_comp_pipe_layout, 0, 1, &ds, 0, NULL);
+  }
+  vkCmdPushConstants(cmd, vk->blur_comp_pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(*push), push);
+
+  uint32_t gx = ((uint32_t)push->dst_width + 15u) / 16u;
+  uint32_t gy = ((uint32_t)push->dst_height + 15u) / 16u;
+  vkCmdDispatch(cmd, gx, gy, 1);
+  return true;
 }
 
 // Renders one blur pass for the damaged clip into dst_buffer and advances
@@ -3890,11 +4866,53 @@ static void render_blur_segments(
 
   const int dst_w = blur_level_dim(full_bounds->width, dst_divisor);
   const int dst_h = blur_level_dim(full_bounds->height, dst_divisor);
-  const struct temp_viewport vp = temp_viewport_begin(pass, dst_w, dst_h);
 
   struct fx_framebuffer* src_fb = fx_options->current_buffer;
   const int src_w = fb_width(src_fb);
   const int src_h = fb_height(src_fb);
+
+  const int sample_width = blur_level_dim(full_bounds->width, sample_divisor);
+  const int sample_height = blur_level_dim(full_bounds->height, sample_divisor);
+  const float sb[4] = {
+      0.5F / src_w,
+      0.5F / src_h,
+      (sample_width - 0.5F) / src_w,
+      (sample_height - 0.5F) / src_h,
+  };
+
+  if (shader_id == FX_VK_SHADER_BLUR1) {
+    struct vk_blur_comp_push push = {
+        .sample_bounds = {sb[0], sb[1], sb[2], sb[3]},
+        .halfpixel = {0.5F / (src_w / 2.0F), 0.5F / (src_h / 2.0F)},
+        .uv_scale = {2.0F / src_w, 2.0F / src_h},
+        .radius = blur_data->radius,
+        .mode = 0,
+        .dst_width = dst_w,
+        .dst_height = dst_h,
+    };
+    if (vk_dispatch_blur_compute(pass, &src_fb->image, &dst_buffer->image, &push)) {
+      TRACY_BOTH_ZONES_END;
+      fx_options->current_buffer = dst_buffer;
+      return;
+    }
+  } else if (!with_effects) {
+    struct vk_blur_comp_push push = {
+        .sample_bounds = {sb[0], sb[1], sb[2], sb[3]},
+        .halfpixel = {0.5F / (src_w * 2.0F), 0.5F / (src_h * 2.0F)},
+        .uv_scale = {0.5F / src_w, 0.5F / src_h},
+        .radius = blur_data->radius,
+        .mode = 1,
+        .dst_width = dst_w,
+        .dst_height = dst_h,
+    };
+    if (vk_dispatch_blur_compute(pass, &src_fb->image, &dst_buffer->image, &push)) {
+      TRACY_BOTH_ZONES_END;
+      fx_options->current_buffer = dst_buffer;
+      return;
+    }
+  }
+
+  const struct temp_viewport vp = temp_viewport_begin(pass, dst_w, dst_h);
 
   const struct wlr_box dst_box = {.width = dst_w, .height = dst_h};
   const struct wlr_fbox src_fbox = {
@@ -3905,15 +4923,6 @@ static void render_blur_segments(
   struct vk_vert_ubo vert = {0};
   make_proj_mat4(vert.proj, pass->projection_matrix, &dst_box);
   make_tex_mat4(vert.tex_proj, options->transform, &src_fbox);
-
-  const int sample_width = blur_level_dim(full_bounds->width, sample_divisor);
-  const int sample_height = blur_level_dim(full_bounds->height, sample_divisor);
-  const float sb[4] = {
-      0.5F / src_w,
-      0.5F / src_h,
-      (sample_width - 0.5F) / src_w,
-      (sample_height - 0.5F) / src_h,
-  };
 
   struct fx_vk_sampler_binding samplers[FX_VK_MAX_SAMPLERS] = {
       [0] = {.image = &src_fb->image, .nearest = false},
@@ -3971,9 +4980,7 @@ static struct fx_framebuffer* get_main_buffer_blur(
   struct fx_render_blur_pass_options local_options = *fx_options;
   fx_options = &local_options;
 
-  struct wlr_box buffer_bounds = {
-      0, 0, fb_width(fx_options->current_buffer), fb_height(fx_options->current_buffer)
-  };
+  struct wlr_box buffer_bounds = {0, 0, fb_width(fx_options->current_buffer), fb_height(fx_options->current_buffer)};
 
   // We don't want to affect the reference blur_data
   struct blur_data blur_data = blur_data_apply_strength(fx_options->blur_data, fx_options->blur_strength);
@@ -4067,9 +5074,7 @@ static struct fx_framebuffer* get_main_buffer_blur(
   for (int i = blur_data.num_passes - 1; i >= last_upsample; --i) {
     wlr_region_scale(&scaled_damage, &damage, 1.0F / (1 << i));
     struct fx_framebuffer* dst = i == 0 ? full_buf : (fx_options->current_buffer == half_buf ? swap_buf : half_buf);
-    render_blur_segments(
-        pass, fx_options, FX_VK_SHADER_BLUR2, i == 0, 1 << (i + 1), 1 << i, &buffer_bounds, dst
-    );
+    render_blur_segments(pass, fx_options, FX_VK_SHADER_BLUR2, i == 0, 1 << (i + 1), 1 << i, &buffer_bounds, dst);
   }
   if (final_upsample != NULL) {
     *final_upsample = blur_data;
@@ -4152,8 +5157,7 @@ static bool optimized_buffers_fit(const struct fx_render_pass* pass, const struc
 // True when fx_render_pass_add_texture would draw the full-resolution blur
 // level with nothing beyond the alpha, corners, clipped region and blending
 // that render_blur_composite reproduces.
-static bool
-blur_composite_is_copy(const struct fx_render_pass* pass, const struct fx_render_texture_options* options) {
+static bool blur_composite_is_copy(const struct fx_render_pass* pass, const struct fx_render_texture_options* options) {
   const struct wlr_render_texture_options* base = &options->base;
   struct wlr_color_primaries srgb;
   wlr_color_primaries_from_named(&srgb, WLR_COLOR_NAMED_PRIMARIES_SRGB);
@@ -4337,12 +5341,13 @@ static void render_blur_composite(
   const int sample_height = blur_level_dim(source_height, 2);
 
   struct vk_blur2_frag_ubo frag = {
-      .sample_bounds = {
-          0.5F / level_width,
-          0.5F / level_height,
-          (sample_width - 0.5F) / level_width,
-          (sample_height - 0.5F) / level_height,
-      },
+      .sample_bounds =
+          {
+              0.5F / level_width,
+              0.5F / level_height,
+              (sample_width - 0.5F) / level_width,
+              (sample_height - 0.5F) / level_height,
+          },
       .halfpixel = {0.5F / (level_width * 2.0F), 0.5F / (level_height * 2.0F)},
       .radius = blur_data->radius,
       .alpha = wlr_render_texture_options_get_alpha(options),
@@ -4392,7 +5397,9 @@ static void render_blur_composite(
   fill_region_mask_ubo(tex_options, frag.region_mask_matrix, &frag.has_region_mask, &mask_sampler);
   enum fx_vk_blend_mode blend = vk_blend_from_wlr(options->blend_mode);
   if (fx_options->shell != NULL) {
-    render_shell(pass, fx_options, shader_id, blend, &vert, &frag, fx_texture_vk_image(texture), &dst_box, &clip_region);
+    render_shell(
+        pass, fx_options, shader_id, blend, &vert, &frag, fx_texture_vk_image(texture), &dst_box, &clip_region
+    );
   } else {
     struct fx_vk_sampler_binding samplers[FX_VK_MAX_SAMPLERS] = {
         [0] = {.image = fx_texture_vk_image(texture), .nearest = false},
@@ -4565,9 +5572,7 @@ void fx_render_pass_add_blur(struct fx_render_pass* pass, struct fx_render_blur_
         upsample_opts.tex_options.base.transform = WL_OUTPUT_TRANSFORM_NORMAL;
         upsample_opts.tex_options.base.filter_mode = WLR_SCALE_FILTER_BILINEAR;
         upsample_opts.tex_options.base.clip = &damage;
-        render_blur_segments(
-            pass, &upsample_opts, FX_VK_SHADER_BLUR2, true, 2, 1, &full_bounds, full_buffer
-        );
+        render_blur_segments(pass, &upsample_opts, FX_VK_SHADER_BLUR2, true, 2, 1, &full_bounds, full_buffer);
         pixman_region32_fini(&damage);
         buffer = full_buffer;
         buffer_leased = true;
@@ -4594,6 +5599,7 @@ void fx_render_pass_add_blur(struct fx_render_pass* pass, struct fx_render_blur_
     masked = vk_pass_ensure_stencil(pass, fb_width(pass->buffer), fb_height(pass->buffer));
   }
   if (masked) {
+    vk_pass_flush_quad_batch(pass);
     pass_state->stencil_mode = FX_VK_STENCIL_WRITE;
     pass_state->stencil_needs_clear = true;
     const bool prev_suppress_capture = pass->suppress_capture_draws;
@@ -4613,17 +5619,19 @@ void fx_render_pass_add_blur(struct fx_render_pass* pass, struct fx_render_blur_
     }
     if (!wlr_box_empty(&fx_options->unmasked_box)) {
       const struct fx_render_rect_options band = {
-          .base = {
-              .box = fx_options->unmasked_box,
-              .color = {1, 1, 1, 1},
-              .clip = fx_options->tex_options.base.clip,
-          },
+          .base =
+              {
+                  .box = fx_options->unmasked_box,
+                  .color = {1, 1, 1, 1},
+                  .clip = fx_options->tex_options.base.clip,
+              },
           .clipped_region = fx_options->clipped_region,
       };
       fx_render_pass_add_rect(pass, &band);
     }
     pass->suppress_capture_draws = prev_suppress_capture;
 
+    vk_pass_flush_quad_batch(pass);
     pass_state->stencil_mode = FX_VK_STENCIL_TEST;
   }
 
@@ -4710,6 +5718,7 @@ void fx_render_pass_add_blur(struct fx_render_pass* pass, struct fx_render_blur_
   wlr_texture_destroy(&blur_texture->wlr_texture);
 
   if (masked) {
+    vk_pass_flush_quad_batch(pass);
     pass_state->stencil_mode = FX_VK_STENCIL_NONE;
     pass_state->stencil_needs_clear = false;
   }
@@ -4736,9 +5745,7 @@ bool fx_render_pass_has_usable_optimized_blur(
   return optimized_blur_usable(pass, fbos);
 }
 
-bool fx_render_pass_add_optimized_blur(
-    struct fx_render_pass* pass, struct fx_render_blur_pass_options* fx_options
-) {
+bool fx_render_pass_add_optimized_blur(struct fx_render_pass* pass, struct fx_render_blur_pass_options* fx_options) {
   if (!optimized_blur_target_aligned(pass)) {
     return false;
   }
@@ -4924,7 +5931,7 @@ bool fx_render_pass_read_to_buffer(
   wlr_texture_destroy(src_tex);
 
   temp_viewport_end(pass, &vp);
-  copied = true;
+  copied = !pass->vk_state->failed;
 
 done:
   pass->animation_failed |= !copied;
@@ -4996,9 +6003,8 @@ void fx_renderer_split_blur_composite_for_test(struct wlr_renderer* renderer, bo
 }
 
 struct fx_render_pass* fx_begin_buffer_pass(
-    struct fx_framebuffer* buffer, struct fx_render_timer* timer,
-    struct wlr_drm_syncobj_timeline* signal_timeline, uint64_t signal_point,
-    struct wlr_color_transform* color_transform, struct fx_offscreen_buffers* output_buffers,
+    struct fx_framebuffer* buffer, struct fx_render_timer* timer, struct wlr_drm_syncobj_timeline* signal_timeline,
+    uint64_t signal_point, struct wlr_color_transform* color_transform, struct fx_offscreen_buffers* output_buffers,
     enum wlr_color_transfer_function pq_sdr_transfer, bool offscreen_composition
 ) {
   if (buffer->external_only) {
@@ -5106,8 +6112,7 @@ struct fx_render_pass* fx_begin_buffer_pass(
     }
 
     bool ten_bit_output = buffer->drm_format == DRM_FORMAT_XRGB2101010 || buffer->drm_format == DRM_FORMAT_XBGR2101010;
-    const uint32_t format =
-        ten_bit_output && renderer->wlr_renderer.features.output_color_transform
+    const uint32_t format = ten_bit_output && renderer->wlr_renderer.features.output_color_transform
         ? DRM_FORMAT_ABGR16161616F
         : DRM_FORMAT_ABGR8888;
     struct fx_framebuffer** composition = &output_buffers->sdr_composition_buffer;
@@ -5145,31 +6150,50 @@ struct fx_render_pass* fx_begin_buffer_pass(
     return NULL;
   }
 
-  VkCommandBufferAllocateInfo cmd_alloc = {
-      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
-      .commandPool = vk->cmd_pool,
-      .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
-      .commandBufferCount = 1,
-  };
+  VkCommandBuffer prev_active_cmd = vk->active_cmd;
+  struct fx_vk_frame_slot* slot = NULL;
   VkCommandBuffer cmd = VK_NULL_HANDLE;
-  if (vkAllocateCommandBuffers(vk->dev, &cmd_alloc, &cmd) != VK_SUCCESS) {
-    free(pass);
-    return NULL;
-  }
   VkCommandBufferBeginInfo begin_info = {
       .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
       .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
   };
-  if (vkBeginCommandBuffer(cmd, &begin_info) != VK_SUCCESS) {
-    vkFreeCommandBuffers(vk->dev, vk->cmd_pool, 1, &cmd);
-    free(pass);
-    return NULL;
+  if (prev_active_cmd == VK_NULL_HANDLE) {
+    slot = &renderer->frames[renderer->frame_idx % FX_VK_MAX_FRAMES_IN_FLIGHT];
+    renderer->frame_idx++;
+    if (!fx_renderer_frame_slot_wait_and_reset(renderer, slot)) {
+      free(pass);
+      return NULL;
+    }
+    cmd = slot->cmd;
+    if (vkBeginCommandBuffer(cmd, &begin_info) != VK_SUCCESS) {
+      free(pass);
+      return NULL;
+    }
+  } else {
+    VkCommandBufferAllocateInfo cmd_alloc = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+        .commandPool = vk->cmd_pool,
+        .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+        .commandBufferCount = 1,
+    };
+    if (vkAllocateCommandBuffers(vk->dev, &cmd_alloc, &cmd) != VK_SUCCESS) {
+      free(pass);
+      return NULL;
+    }
+    if (vkBeginCommandBuffer(cmd, &begin_info) != VK_SUCCESS) {
+      vkFreeCommandBuffers(vk->dev, vk->cmd_pool, 1, &cmd);
+      free(pass);
+      return NULL;
+    }
+    fx_vk_ubo_ring_reset(&renderer->ubo_ring);
   }
 
   struct fx_vk_pass_state* state = calloc(1, sizeof(*state));
   if (state == NULL) {
     vkEndCommandBuffer(cmd);
-    vkFreeCommandBuffers(vk->dev, vk->cmd_pool, 1, &cmd);
+    if (slot == NULL) {
+      vkFreeCommandBuffers(vk->dev, vk->cmd_pool, 1, &cmd);
+    }
     free(pass);
     return NULL;
   }
@@ -5180,13 +6204,16 @@ struct fx_render_pass* fx_begin_buffer_pass(
   pass->output_buffer = buffer;
   pass->vk_cmd = cmd;
   state->pass = pass;
-  state->prev_active_cmd = vk->active_cmd;
+  state->prev_active_cmd = prev_active_cmd;
   state->prev_layout_updates = vk->layout_updates;
   wl_list_init(&state->layout_updates);
+  state->slot = slot;
+  state->prev_pass_state = renderer->active_pass_state;
+  renderer->active_pass_state = state;
   vk->active_cmd = cmd;
   vk->layout_updates = &state->layout_updates;
-  if (state->prev_active_cmd == VK_NULL_HANDLE) {
-    fx_vk_ubo_ring_reset(&renderer->ubo_ring);
+  if (slot != NULL) {
+    renderer->active_slot = slot;
   }
   pass->vk_state = state;
   pass->timer = timer;

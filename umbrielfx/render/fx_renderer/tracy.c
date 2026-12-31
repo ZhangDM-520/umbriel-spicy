@@ -54,9 +54,15 @@ static bool reset_queries(struct fx_vk_device* vk, VkQueryPool pool, uint32_t fi
 }
 
 static void reset_pending_queries(struct tracy_data* tracy_data) {
-  struct fx_vk_device* vk = tracy_data->renderer->vk;
+  struct fx_renderer* renderer = tracy_data->renderer;
+  struct fx_vk_device* vk = renderer->vk;
   if (vk != NULL && vk->active_cmd != VK_NULL_HANDLE) {
     return;
+  }
+  for (size_t i = 0; i < FX_VK_MAX_FRAMES_IN_FLIGHT; i++) {
+    if (renderer->frames[i].in_flight) {
+      return;
+    }
   }
   uint32_t head = tracy_data->queue.head;
   uint32_t tail = tracy_data->queue.tail;
@@ -205,13 +211,19 @@ void tracy_gpu_context_collect(struct tracy_data* tracy_data) {
 
     uint64_t timestamp = 0;
     if (!tracy_data->queue.queries[q].discarded) {
+      uint64_t results[2] = {0, 0};
       VkResult res = vkGetQueryPoolResults(
-          vk->dev, tracy_data->query_pool, q, 1, sizeof(timestamp), &timestamp, sizeof(timestamp), VK_QUERY_RESULT_64_BIT
+          vk->dev, tracy_data->query_pool, q, 1, sizeof(results), results, sizeof(results),
+          VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT
       );
+      if (res == VK_NOT_READY || (res == VK_SUCCESS && results[1] == 0)) {
+        break;
+      }
       if (res != VK_SUCCESS) {
         wlr_log(WLR_ERROR, "vkGetQueryPoolResults failed: %d", res);
         break;
       }
+      timestamp = results[0];
     }
 
     const struct ___tracy_gpu_time_data data = {
@@ -270,7 +282,8 @@ struct tracy_data* tracy_gpu_context_new(struct fx_renderer* renderer) {
   }
 
   tracy_data->renderer = renderer;
-  tracy_data->timestamp_mask = vk->timestamp_valid_bits >= 64 ? UINT64_MAX : ((1ULL << vk->timestamp_valid_bits) - 1ULL);
+  tracy_data->timestamp_mask =
+      vk->timestamp_valid_bits >= 64 ? UINT64_MAX : ((1ULL << vk->timestamp_valid_bits) - 1ULL);
 
   VkQueryPoolCreateInfo qp_info = {
       .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
@@ -299,7 +312,8 @@ struct tracy_data* tracy_gpu_context_new(struct fx_renderer* renderer) {
       if (vkGetQueryPoolResults(
               vk->dev, tracy_data->query_pool, 0, 1, sizeof(ts), &ts, sizeof(ts),
               VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT
-          ) == VK_SUCCESS) {
+          )
+          == VK_SUCCESS) {
         initial_gpu_time = (int64_t)(ts & tracy_data->timestamp_mask);
       }
     }

@@ -1,10 +1,14 @@
+#define _GNU_SOURCE
 #include "corner_shape_glsl_src.h"
 #include "render/fx_renderer/corner_shape.h"
 #include "render/fx_renderer/effect.h"
 #include "render/fx_renderer/fx_renderer.h"
 #include "render/vk/vk_pipeline.h"
+#include "util/env.h"
 
 #include <ctype.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <math.h>
 #include <shaderc/shaderc.h>
 #include <spirv/unified1/spirv.h>
@@ -12,6 +16,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <wlr/util/log.h>
 
 _Static_assert(FX_AUDIO_BANDS == 64, "audio shader coordinates require 64 bands");
@@ -196,9 +202,12 @@ static void destroy_vk_resources(struct fx_effect_shader* shader) {
 static void effect_renderer_destroy(struct wl_listener* listener, void* data) {
   (void)data;
   struct fx_effect_shader* shader = wl_container_of(listener, shader, destroy);
+  fx_effect_shader_ref(shader);
+  fx_renderer_wait_all_slots(shader->renderer);
   destroy_vk_resources(shader);
   shader->renderer = NULL;
   wl_list_remove(&shader->destroy.link);
+  fx_effect_shader_unref(shader);
 }
 
 struct fx_effect_shader* fx_effect_shader_ref(struct fx_effect_shader* shader) {
@@ -291,8 +300,9 @@ VkPipeline fx_effect_shader_get_pipeline(
   if (shader == NULL || shader->renderer == NULL || shader->frag_module == VK_NULL_HANDLE) {
     return VK_NULL_HANDLE;
   }
+  enum fx_vk_blend_mode key_blend = fx_vk_pipeline_key_blend(shader->renderer->vk, blend);
   for (unsigned i = 0; i < shader->pipeline_count; i++) {
-    if (shader->pipelines[i].format == color_format && shader->pipelines[i].blend == blend) {
+    if (shader->pipelines[i].format == color_format && shader->pipelines[i].blend == key_blend) {
       return shader->pipelines[i].pipeline;
     }
   }
@@ -306,14 +316,14 @@ VkPipeline fx_effect_shader_get_pipeline(
     shader->pipeline_cap = new_cap;
   }
   VkPipeline pipe = fx_vk_create_graphics_pipeline(
-      shader->renderer->vk, shader->renderer->shaders.vert, shader->frag_module, color_format, blend
+      shader->renderer->vk, shader->renderer->shaders.vert, shader->frag_module, color_format, key_blend
   );
   if (pipe == VK_NULL_HANDLE) {
     return VK_NULL_HANDLE;
   }
   shader->pipelines[shader->pipeline_count++] = (struct fx_effect_pipeline_entry){
       .format = color_format,
-      .blend = blend,
+      .blend = key_blend,
       .pipeline = pipe,
   };
   return pipe;
@@ -889,6 +899,258 @@ invalid:
   return false;
 }
 
+#define FX_EFFECT_CACHE_TAG "umbrielfx-effect-v1"
+#define FX_EFFECT_CACHE_MAGIC 0x58464555u
+#define FX_EFFECT_CACHE_VERSION 1u
+#define FX_EFFECT_CACHE_MAX_SPIRV (4u * 1024u * 1024u)
+#define FX_EFFECT_CACHE_SPIRV_MAGIC 0x07230203u
+#define FX_EFFECT_CACHE_FLAG_HISTORY (1u << 0)
+#define FX_EFFECT_CACHE_FLAG_BLUR (1u << 1)
+
+struct fx_effect_cache_header {
+  uint32_t magic;
+  uint32_t version;
+  uint32_t kind;
+  uint32_t flags;
+  uint32_t ubo_size;
+  uint32_t uniform_count;
+  uint32_t spirv_bytes;
+  uint32_t reserved;
+};
+
+struct fx_effect_cache_uniform {
+  char name[FX_UNIFORM_NAME_MAX];
+  uint32_t type;
+  uint32_t count;
+  uint32_t offset;
+  uint32_t stride;
+};
+
+static uint64_t effect_fnv1a_64_update(uint64_t h, const void* data, size_t len) {
+  const uint8_t* p = (const uint8_t*)data;
+  for (size_t i = 0; i < len; i++) {
+    h ^= (uint64_t)p[i];
+    h *= 1099511628211ull;
+  }
+  return h;
+}
+
+static char* resolve_effect_cache_path(enum fx_effect_kind kind, const char* source_text, size_t src_len) {
+  if (env_is_enabled("UMBRIELFX_NO_PIPELINE_CACHE")) {
+    return NULL;
+  }
+  const char* dir = NULL;
+  const char* base = getenv("XDG_CACHE_HOME");
+  if (base && base[0] != '\0') {
+    dir = "/umbriel/spirv";
+  } else {
+    base = getenv("HOME");
+    if (!base || base[0] == '\0') {
+      return NULL;
+    }
+    dir = "/.cache/umbriel/spirv";
+  }
+
+  const char tag[] = FX_EFFECT_CACHE_TAG;
+  uint32_t kind_u32 = (uint32_t)kind;
+  uint64_t h1 = 14695981039346656037ull;
+  h1 = effect_fnv1a_64_update(h1, tag, sizeof(tag));
+  h1 = effect_fnv1a_64_update(h1, &kind_u32, sizeof(kind_u32));
+  h1 = effect_fnv1a_64_update(h1, source_text, src_len);
+
+  uint64_t h2 = 0x9e3779b97f4a7c15ull;
+  h2 = effect_fnv1a_64_update(h2, &kind_u32, sizeof(kind_u32));
+  h2 = effect_fnv1a_64_update(h2, source_text, src_len);
+  h2 = effect_fnv1a_64_update(h2, tag, sizeof(tag));
+
+  char filename[64];
+  snprintf(filename, sizeof(filename), "/efx-%016llx%016llx.bin", (unsigned long long)h1, (unsigned long long)h2);
+  size_t len = strlen(base) + strlen(dir) + strlen(filename) + 1;
+  char* path = malloc(len);
+  if (!path) {
+    return NULL;
+  }
+  snprintf(path, len, "%s%s%s", base, dir, filename);
+  return path;
+}
+
+static bool effect_read_all(int fd, void* dst, size_t size) {
+  uint8_t* p = (uint8_t*)dst;
+  size_t off = 0;
+  while (off < size) {
+    ssize_t n = read(fd, p + off, size - off);
+    if (n < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      return false;
+    }
+    if (n == 0) {
+      return false;
+    }
+    off += (size_t)n;
+  }
+  return true;
+}
+
+static bool effect_write_all(int fd, const void* src, size_t size) {
+  const uint8_t* p = (const uint8_t*)src;
+  size_t off = 0;
+  while (off < size) {
+    ssize_t n = write(fd, p + off, size - off);
+    if (n <= 0) {
+      if (n < 0 && errno == EINTR) {
+        continue;
+      }
+      return false;
+    }
+    off += (size_t)n;
+  }
+  return true;
+}
+
+static bool load_cached_effect_shader(
+    struct fx_vk_device* vk, const char* path, enum fx_effect_kind kind, struct fx_effect_shader* shader
+) {
+  if (!path) {
+    return false;
+  }
+  int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+  if (fd < 0) {
+    return false;
+  }
+
+  bool ok = false;
+  struct stat st;
+  const size_t max_file_size = sizeof(struct fx_effect_cache_header)
+      + FX_EFFECT_UNIFORM_CACHE * sizeof(struct fx_effect_cache_uniform) + FX_EFFECT_CACHE_MAX_SPIRV;
+  if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size >= (off_t)sizeof(struct fx_effect_cache_header)
+      && (uint64_t)st.st_size <= max_file_size) {
+    struct fx_effect_cache_header hdr;
+    if (effect_read_all(fd, &hdr, sizeof(hdr))
+        && hdr.magic == FX_EFFECT_CACHE_MAGIC
+        && hdr.version == FX_EFFECT_CACHE_VERSION
+        && hdr.kind == (uint32_t)kind
+        && hdr.reserved == 0
+        && (hdr.flags & ~(FX_EFFECT_CACHE_FLAG_HISTORY | FX_EFFECT_CACHE_FLAG_BLUR)) == 0
+        && hdr.ubo_size <= sizeof(shader->ubo_data)
+        && (hdr.ubo_size % 16) == 0
+        && hdr.uniform_count <= FX_EFFECT_UNIFORM_CACHE
+        && hdr.spirv_bytes >= 20
+        && (hdr.spirv_bytes % 4) == 0
+        && hdr.spirv_bytes <= FX_EFFECT_CACHE_MAX_SPIRV) {
+      size_t uniforms_bytes = (size_t)hdr.uniform_count * sizeof(struct fx_effect_cache_uniform);
+      size_t expected_size = sizeof(hdr) + uniforms_bytes + hdr.spirv_bytes;
+      if ((uint64_t)st.st_size == expected_size) {
+        struct fx_effect_cache_uniform cached_uniforms[FX_EFFECT_UNIFORM_CACHE];
+        uint32_t* spirv = malloc(hdr.spirv_bytes);
+        if (spirv != NULL
+            && (uniforms_bytes == 0 || effect_read_all(fd, cached_uniforms, uniforms_bytes))
+            && effect_read_all(fd, spirv, hdr.spirv_bytes)
+            && spirv[0] == FX_EFFECT_CACHE_SPIRV_MAGIC) {
+          bool uniforms_valid = true;
+          for (uint32_t i = 0; i < hdr.uniform_count; i++) {
+            const struct fx_effect_cache_uniform* cu = &cached_uniforms[i];
+            if (cu->name[0] == '\0'
+                || memchr(cu->name, '\0', sizeof(cu->name)) == NULL
+                || cu->type > FX_UNIFORM_BOOL
+                || cu->count == 0
+                || cu->offset > hdr.ubo_size) {
+              uniforms_valid = false;
+              break;
+            }
+          }
+          if (uniforms_valid) {
+            VkShaderModule mod = fx_vk_create_shader_module(vk, spirv, hdr.spirv_bytes);
+            if (mod != VK_NULL_HANDLE) {
+              shader->frag_module = mod;
+              shader->uses_history = (hdr.flags & FX_EFFECT_CACHE_FLAG_HISTORY) != 0;
+              shader->uses_blur = (hdr.flags & FX_EFFECT_CACHE_FLAG_BLUR) != 0;
+              shader->ubo_size = hdr.ubo_size;
+              shader->uniform_count = hdr.uniform_count;
+              for (uint32_t i = 0; i < hdr.uniform_count; i++) {
+                struct fx_effect_uniform* dst = &shader->uniforms[i];
+                const struct fx_effect_cache_uniform* src = &cached_uniforms[i];
+                memset(dst, 0, sizeof(*dst));
+                memcpy(dst->name, src->name, sizeof(dst->name));
+                dst->type = (enum fx_uniform_type)src->type;
+                dst->count = src->count;
+                dst->offset = src->offset;
+                dst->stride = src->stride;
+              }
+              ok = true;
+            }
+          }
+        }
+        free(spirv);
+      }
+    }
+  }
+  close(fd);
+  return ok;
+}
+
+static void save_cached_effect_shader(
+    const char* path, const struct fx_effect_shader* shader, const uint32_t* spirv, size_t spirv_bytes
+) {
+  if (!path || !shader || !spirv || spirv_bytes < 20 || (spirv_bytes % 4) != 0
+      || spirv_bytes > FX_EFFECT_CACHE_MAX_SPIRV || shader->uniform_count > FX_EFFECT_UNIFORM_CACHE) {
+    return;
+  }
+  if (!fx_vk_ensure_parent_dirs(path)) {
+    return;
+  }
+
+  size_t tmp_len = strlen(path) + sizeof(".tmp.XXXXXX");
+  char* tmp_path = malloc(tmp_len);
+  if (!tmp_path) {
+    return;
+  }
+  snprintf(tmp_path, tmp_len, "%s.tmp.XXXXXX", path);
+
+  int fd = mkostemp(tmp_path, O_CLOEXEC);
+  if (fd < 0) {
+    free(tmp_path);
+    return;
+  }
+
+  struct fx_effect_cache_header hdr = {
+      .magic = FX_EFFECT_CACHE_MAGIC,
+      .version = FX_EFFECT_CACHE_VERSION,
+      .kind = (uint32_t)shader->kind,
+      .flags = (shader->uses_history ? FX_EFFECT_CACHE_FLAG_HISTORY : 0u)
+          | (shader->uses_blur ? FX_EFFECT_CACHE_FLAG_BLUR : 0u),
+      .ubo_size = (uint32_t)shader->ubo_size,
+      .uniform_count = shader->uniform_count,
+      .spirv_bytes = (uint32_t)spirv_bytes,
+      .reserved = 0,
+  };
+
+  struct fx_effect_cache_uniform cached_uniforms[FX_EFFECT_UNIFORM_CACHE];
+  for (unsigned i = 0; i < shader->uniform_count; i++) {
+    const struct fx_effect_uniform* src = &shader->uniforms[i];
+    struct fx_effect_cache_uniform* dst = &cached_uniforms[i];
+    memset(dst, 0, sizeof(*dst));
+    memcpy(dst->name, src->name, sizeof(dst->name));
+    dst->type = (uint32_t)src->type;
+    dst->count = src->count;
+    dst->offset = src->offset;
+    dst->stride = src->stride;
+  }
+
+  size_t uniforms_bytes = (size_t)shader->uniform_count * sizeof(struct fx_effect_cache_uniform);
+  bool write_ok = effect_write_all(fd, &hdr, sizeof(hdr))
+      && (uniforms_bytes == 0 || effect_write_all(fd, cached_uniforms, uniforms_bytes))
+      && effect_write_all(fd, spirv, spirv_bytes);
+  if (close(fd) != 0) {
+    write_ok = false;
+  }
+  if (!write_ok || rename(tmp_path, path) != 0) {
+    unlink(tmp_path);
+  }
+  free(tmp_path);
+}
+
 struct fx_effect_shader* fx_effect_shader_create(
     struct wlr_renderer* renderer, enum fx_effect_kind kind, const char* source, const char* label
 ) {
@@ -927,10 +1189,20 @@ struct fx_effect_shader* fx_effect_shader_create(
     return NULL;
   }
 
+  char* cache_path = resolve_effect_cache_path(kind, source_text, strlen(source_text));
+  if (load_cached_effect_shader(fx->vk, cache_path, kind, shader)) {
+    free(cache_path);
+    free(source_text);
+    shader->destroy.notify = effect_renderer_destroy;
+    wl_signal_add(&renderer->events.destroy, &shader->destroy);
+    return shader;
+  }
+
   if (needs_preprocess) {
     shaderc_compilation_result_t result = compile_effect_source(source_text, shader->label, true);
     free(source_text);
     if (result == NULL) {
+      free(cache_path);
       free(shader);
       return NULL;
     }
@@ -939,6 +1211,7 @@ struct fx_effect_shader* fx_effect_shader_create(
   }
   char* user = source_text != NULL ? strstr(source_text, kUserLine) : NULL;
   if (user == NULL) {
+    free(cache_path);
     free(source_text);
     free(shader);
     return NULL;
@@ -984,6 +1257,7 @@ struct fx_effect_shader* fx_effect_shader_create(
   bool lowered_ok = lowered != NULL && lower_uniforms(source_text, lowered + (user - source_text), &b);
   free(source_text);
   if (!lowered_ok) {
+    free(cache_path);
     free(lowered);
     free(shader);
     return NULL;
@@ -994,6 +1268,7 @@ struct fx_effect_shader* fx_effect_shader_create(
         WLR_ERROR, "Effect shader '%s' UBO size (%zu) exceeds maximum (%zu); rejecting",
         shader->label, shader->ubo_size, sizeof(shader->ubo_data)
     );
+    free(cache_path);
     free(lowered);
     free(shader);
     return NULL;
@@ -1001,15 +1276,22 @@ struct fx_effect_shader* fx_effect_shader_create(
   char* fragment = insert_ubo(lowered, b.glsl, b.glsl_len);
   free(lowered);
   if (fragment == NULL) {
+    free(cache_path);
     free(shader);
     return NULL;
   }
 
   wlr_log(WLR_INFO, "Compiling %s shader: %s", kind_name(kind), label);
-  shader->frag_module = fx_vk_compile_glsl_to_module(fx->vk, fragment, false, label);
+  uint32_t* spirv_code = NULL;
+  size_t spirv_bytes = 0;
+  if (fx_vk_compile_glsl_to_spirv(fx->vk, fragment, false, label, &spirv_code, &spirv_bytes)) {
+    shader->frag_module = fx_vk_create_shader_module(fx->vk, spirv_code, spirv_bytes);
+  }
   free(fragment);
   if (shader->frag_module == VK_NULL_HANDLE) {
     wlr_log(WLR_ERROR, "Animation effect '%s' [%s] rejected; using built-in animation", label, kind_name(kind));
+    free(spirv_code);
+    free(cache_path);
     free(shader);
     return NULL;
   }
@@ -1029,6 +1311,12 @@ struct fx_effect_shader* fx_effect_shader_create(
       u->count = 1;
     }
   }
+
+  if (cache_path != NULL) {
+    save_cached_effect_shader(cache_path, shader, spirv_code, spirv_bytes);
+    free(cache_path);
+  }
+  free(spirv_code);
 
   return shader;
 }
