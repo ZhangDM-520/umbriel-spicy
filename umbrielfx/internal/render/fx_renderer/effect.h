@@ -58,6 +58,11 @@ struct fx_effect_shader {
   bool bounded;
   unsigned uniform_count;
   struct fx_effect_uniform uniforms[FX_EFFECT_UNIFORM_CACHE];
+  int32_t* uniform_table;
+  uint32_t uniform_table_cap;
+  int32_t idx_palette_count;
+  int32_t idx_time;
+  int32_t idx_live_available;
   uint8_t ubo_data[FX_EFFECT_UBO_SIZE];
   size_t ubo_size;
 };

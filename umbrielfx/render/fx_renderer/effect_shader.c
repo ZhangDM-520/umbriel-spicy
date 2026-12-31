@@ -290,6 +290,7 @@ void fx_effect_shader_unref(struct fx_effect_shader* shader) {
   for (unsigned i = 0; i < shader->pass_count; ++i) {
     fx_effect_shader_unref(shader->passes[i]);
   }
+  free(shader->uniform_table);
   free(shader->pipelines);
   free(shader);
 }
@@ -329,13 +330,83 @@ VkPipeline fx_effect_shader_get_pipeline(
   return pipe;
 }
 
-const struct fx_effect_uniform* fx_effect_shader_uniform(const struct fx_effect_shader* shader, const char* name) {
+static uint64_t uniform_name_hash(const char* name) {
+  uint64_t h = 14695981039346656037ull;
+  for (const unsigned char* p = (const unsigned char*)name; *p != '\0'; p++) {
+    h ^= (uint64_t)*p;
+    h *= 1099511628211ull;
+  }
+  return h;
+}
+
+static int32_t find_uniform_index_linear(const struct fx_effect_shader* shader, const char* name) {
   for (unsigned i = 0; i < shader->uniform_count; i++) {
     if (strcmp(shader->uniforms[i].name, name) == 0) {
-      return &shader->uniforms[i];
+      return (int32_t)i;
     }
   }
-  return NULL;
+  return -1;
+}
+
+static int32_t find_uniform_index(const struct fx_effect_shader* shader, const char* name) {
+  if (shader->uniform_table == NULL || shader->uniform_table_cap == 0 || name == NULL) {
+    return -1;
+  }
+  uint32_t mask = shader->uniform_table_cap - 1;
+  uint32_t slot = (uint32_t)uniform_name_hash(name) & mask;
+  for (;;) {
+    int32_t idx = shader->uniform_table[slot];
+    if (idx < 0) {
+      return -1;
+    }
+    if (strcmp(shader->uniforms[idx].name, name) == 0) {
+      return idx;
+    }
+    slot = (slot + 1) & mask;
+  }
+}
+
+static bool build_uniform_index(struct fx_effect_shader* shader) {
+  shader->idx_palette_count = -1;
+  shader->idx_time = -1;
+  shader->idx_live_available = -1;
+  free(shader->uniform_table);
+  shader->uniform_table = NULL;
+  shader->uniform_table_cap = 0;
+
+  if (shader->uniform_count == 0) {
+    return true;
+  }
+  uint32_t cap = 16;
+  while (cap < shader->uniform_count * 2u) {
+    cap *= 2u;
+  }
+  int32_t* table = malloc((size_t)cap * sizeof(*table));
+  if (table == NULL) {
+    return false;
+  }
+  for (uint32_t i = 0; i < cap; i++) {
+    table[i] = -1;
+  }
+  uint32_t mask = cap - 1;
+  for (unsigned i = 0; i < shader->uniform_count; i++) {
+    uint32_t slot = (uint32_t)uniform_name_hash(shader->uniforms[i].name) & mask;
+    while (table[slot] >= 0) {
+      slot = (slot + 1) & mask;
+    }
+    table[slot] = (int32_t)i;
+  }
+  shader->uniform_table = table;
+  shader->uniform_table_cap = cap;
+  shader->idx_palette_count = find_uniform_index(shader, "umbriel_palette_count");
+  shader->idx_time = find_uniform_index(shader, "umbriel_time");
+  shader->idx_live_available = find_uniform_index(shader, "umbriel_live_available");
+  return true;
+}
+
+const struct fx_effect_uniform* fx_effect_shader_uniform(const struct fx_effect_shader* shader, const char* name) {
+  int32_t idx = find_uniform_index(shader, name);
+  return idx >= 0 ? &shader->uniforms[idx] : NULL;
 }
 
 bool fx_effect_shader_reads(const struct fx_effect_shader* shader, const char* uniform) {
@@ -364,14 +435,14 @@ bool fx_effect_shader_cacheable(const struct fx_effect_shader* shader) {
       && !fx_effect_shader_reads(shader, "umbriel_audio_ready");
 }
 
-void fx_effect_shader_bind_uniform_data(
-    struct fx_effect_shader* shader, const char* name, enum fx_uniform_type type, unsigned element_count,
+static void fx_effect_shader_bind_uniform_at(
+    struct fx_effect_shader* shader, int32_t idx, enum fx_uniform_type type, unsigned element_count,
     const void* data, size_t data_bytes
 ) {
-  struct fx_effect_uniform* cached = (struct fx_effect_uniform*)fx_effect_shader_uniform(shader, name);
-  if (cached == NULL) {
+  if (shader == NULL || idx < 0 || (unsigned)idx >= shader->uniform_count) {
     return;
   }
+  struct fx_effect_uniform* cached = &shader->uniforms[idx];
   const unsigned components = fx_uniform_components(type);
   const size_t component_bytes = type == FX_UNIFORM_INT || type == FX_UNIFORM_BOOL ? sizeof(int32_t) : sizeof(float);
   const size_t capacity = data_bytes / component_bytes / components;
@@ -380,7 +451,7 @@ void fx_effect_shader_bind_uniform_data(
       cached->warned = true;
       wlr_log(
           WLR_ERROR, "Effect uniform '%s' does not match the program's declaration or its own storage; ignoring it",
-          name
+          cached->name
       );
     }
     return;
@@ -392,7 +463,7 @@ void fx_effect_shader_bind_uniform_data(
       cached->warned = true;
       wlr_log(
           WLR_INFO, "Effect shader '%s': uniform '%s' supplies %u elements, the program reads %u; binding %u",
-          shader->label, name, element_count, active_count, active_count
+          shader->label, cached->name, element_count, active_count, active_count
       );
     }
   }
@@ -406,6 +477,13 @@ void fx_effect_shader_bind_uniform_data(
   }
 }
 
+void fx_effect_shader_bind_uniform_data(
+    struct fx_effect_shader* shader, const char* name, enum fx_uniform_type type, unsigned element_count,
+    const void* data, size_t data_bytes
+) {
+  fx_effect_shader_bind_uniform_at(shader, find_uniform_index(shader, name), type, element_count, data, data_bytes);
+}
+
 void fx_effect_shader_bind_uniform(struct fx_effect_shader* shader, const struct fx_uniform* uniform) {
   const bool integer = uniform->type == FX_UNIFORM_INT || uniform->type == FX_UNIFORM_BOOL;
   fx_effect_shader_bind_uniform_data(
@@ -416,23 +494,24 @@ void fx_effect_shader_bind_uniform(struct fx_effect_shader* shader, const struct
 }
 
 static void reset_optional_uniforms(struct fx_effect_shader* shader) {
-  static const struct fx_uniform defaults[] = {
-      {.name = "umbriel_palette_count", .type = FX_UNIFORM_INT, .count = 1},
-      {.name = "umbriel_time", .type = FX_UNIFORM_FLOAT, .count = 1},
-  };
-  for (size_t i = 0; i < sizeof(defaults) / sizeof(defaults[0]); i++) {
-    fx_effect_shader_bind_uniform(shader, &defaults[i]);
-  }
+  static const int32_t zero_int = 0;
+  static const float zero_float = 0.0f;
+  fx_effect_shader_bind_uniform_at(
+      shader, shader->idx_palette_count, FX_UNIFORM_INT, 1, &zero_int, sizeof(zero_int)
+  );
+  fx_effect_shader_bind_uniform_at(
+      shader, shader->idx_time, FX_UNIFORM_FLOAT, 1, &zero_float, sizeof(zero_float)
+  );
 }
 
-static void reset_screen_uniforms(struct fx_effect_shader* shader, const struct fx_animation_parameters* parameters) {
+static void reset_screen_uniforms(struct fx_effect_shader* shader) {
   if (shader->kind != FX_EFFECT_SCREEN) {
     return;
   }
   static const float zeros[FX_UNIFORM_FLOATS_MAX] = {0};
   for (unsigned i = 0; i < shader->uniform_count; i++) {
     const struct fx_effect_uniform* cached = &shader->uniforms[i];
-    if (strncmp(cached->name, "umbriel_", 8) == 0 && strcmp(cached->name, "umbriel_live_available") != 0) {
+    if (strncmp(cached->name, "umbriel_", 8) == 0 && (int32_t)i != shader->idx_live_available) {
       continue;
     }
     enum fx_uniform_type type = cached->type;
@@ -441,20 +520,7 @@ static void reset_screen_uniforms(struct fx_effect_shader* shader, const struct 
     }
     const unsigned capacity = FX_UNIFORM_FLOATS_MAX / fx_uniform_components(type);
     const unsigned count = cached->count < capacity ? cached->count : capacity;
-    bool supplied = false;
-    for (unsigned j = 0; j < parameters->uniform_count && j < FX_UNIFORMS_MAX; j++) {
-      const struct fx_uniform* uniform = &parameters->uniforms[j];
-      if (strcmp(uniform->name, cached->name) == 0
-          && uniform->type == type
-          && uniform->count >= count
-          && uniform->count <= capacity) {
-        supplied = true;
-        break;
-      }
-    }
-    if (!supplied) {
-      fx_effect_shader_bind_uniform_data(shader, cached->name, type, count, zeros, sizeof(zeros));
-    }
+    fx_effect_shader_bind_uniform_at(shader, (int32_t)i, type, count, zeros, sizeof(zeros));
   }
 }
 
@@ -462,7 +528,7 @@ void fx_effect_shader_bind_parameters(
     struct fx_effect_shader* shader, const struct fx_animation_parameters* parameters
 ) {
   reset_optional_uniforms(shader);
-  reset_screen_uniforms(shader, parameters);
+  reset_screen_uniforms(shader);
   for (unsigned i = 0; i < parameters->uniform_count && i < FX_UNIFORMS_MAX; i++) {
     fx_effect_shader_bind_uniform(shader, &parameters->uniforms[i]);
   }
@@ -875,7 +941,7 @@ static bool lower_uniforms(const char* original, char* user, struct ubo_builder*
       char delimiter = *p++;
       saved = *name_end;
       *name_end = '\0';
-      if (fx_effect_shader_uniform(b->shader, name) == NULL) {
+      if (find_uniform_index_linear(b->shader, name) < 0) {
         ubo_add_field(b, name, type, count, array, true);
       }
       *name_end = saved;
@@ -1193,6 +1259,11 @@ struct fx_effect_shader* fx_effect_shader_create(
   if (load_cached_effect_shader(fx->vk, cache_path, kind, shader)) {
     free(cache_path);
     free(source_text);
+    if (!build_uniform_index(shader)) {
+      destroy_vk_resources(shader);
+      free(shader);
+      return NULL;
+    }
     shader->destroy.notify = effect_renderer_destroy;
     wl_signal_add(&renderer->events.destroy, &shader->destroy);
     return shader;
@@ -1303,13 +1374,22 @@ struct fx_effect_shader* fx_effect_shader_create(
   shader->uses_blur = uses_blur;
 
   if (uses_audio) {
-    if (shader->uniform_count < FX_EFFECT_UNIFORM_CACHE && fx_effect_shader_uniform(shader, "umbriel_audio_bands") == NULL) {
+    if (shader->uniform_count < FX_EFFECT_UNIFORM_CACHE && find_uniform_index_linear(shader, "umbriel_audio_bands") < 0) {
       struct fx_effect_uniform* u = &shader->uniforms[shader->uniform_count++];
       memset(u, 0, sizeof(*u));
       strcpy(u->name, "umbriel_audio_bands");
       u->type = FX_UNIFORM_INT;
       u->count = 1;
     }
+  }
+
+  if (!build_uniform_index(shader)) {
+    destroy_vk_resources(shader);
+    wl_list_remove(&shader->destroy.link);
+    free(spirv_code);
+    free(cache_path);
+    free(shader);
+    return NULL;
   }
 
   if (cache_path != NULL) {
