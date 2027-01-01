@@ -10,6 +10,7 @@
 #include "output/output.h"
 #include "overview/overview.h"
 #include "scene/effect_registry.h"
+#include "scene/ssd_frame.h"
 #include "scene/surface_blur.h"
 #include "server/server.h"
 #include "view/popup.h"
@@ -875,9 +876,19 @@ namespace umbriel {
       refreshScaleHints();
     }
     const std::optional<TitleBarMode> titleBarMode = rule.titleBar;
-    if (m_titleBarMode != titleBarMode) {
+    const bool overlay = rule.titleBarIsOverlay.value_or(false);
+    if (m_titleBarMode != titleBarMode || m_titleBarIsOverlay != overlay) {
+      const bool overlayChanged = m_titleBarIsOverlay != overlay;
       m_titleBarMode = titleBarMode;
+      m_titleBarIsOverlay = overlay;
+      if (m_workspace != nullptr) {
+        m_workspace->markArrange();
+      }
       refreshTitleBar();
+      // Covers title_bar = "off" where m_ssdFrame is null and syncSsdFrame() cannot see the previous flag.
+      if (overlayChanged && m_mapped) {
+        m_server->scheduleIpcWindowsEvent();
+      }
     }
     syncXdgDecorationMode(titleBarMode.value_or(config().appearance.titleBar.mode));
     if (m_titleBarButtons != rule.titleBarButtons) {
@@ -897,6 +908,13 @@ namespace umbriel {
     if (m_titleBarColors != titleBarColors) {
       m_titleBarColors = titleBarColors;
       syncTitleBarColors();
+    }
+    // syncSsdFrame runs before a reload applies the rules, so a change has to reach an existing frame here too.
+    if (m_titleBarColorSource != rule.titleBarColorSource) {
+      m_titleBarColorSource = rule.titleBarColorSource;
+      if (m_ssdFrame != nullptr) {
+        m_ssdFrame->setColorSource(m_titleBarColorSource);
+      }
     }
     const auto resolve = [&](EffectKind kind, const std::string& fallback, const std::optional<std::string>& selected) {
       EffectSlot& slot = m_effects.slot(kind);

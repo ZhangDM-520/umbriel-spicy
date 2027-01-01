@@ -957,7 +957,8 @@ namespace umbriel {
       entry["sandbox_engine"] = view.sandboxEngine().value_or("");
       entry["content_type"] = contentTypeName(view.contentType());
       entry["floating"] = view.floating();
-      entry["title_bar"] = view.titleBarHeight() > 0;
+      entry["title_bar"] = view.titleBarVisualHeight() > 0;
+      entry["title_bar_is_overlay"] = view.titleBarIsOverlay();
       entry["fullscreen"] = view.scheduledFullscreen();
       entry["windowed_fullscreen"] = view.windowedFullscreen();
       entry["maximized"] = view.scheduledMaximized();

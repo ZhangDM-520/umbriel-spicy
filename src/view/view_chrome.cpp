@@ -46,7 +46,9 @@ namespace umbriel {
     }
   } // namespace
 
-  int View::titleBarHeight() const {
+  int View::titleBarHeight() const { return m_titleBarIsOverlay ? 0 : titleBarVisualHeight(); }
+
+  int View::titleBarVisualHeight() const {
     if (!wantsTitleBar(m_titleBarMode.value_or(config().appearance.titleBar.mode))
         || scheduledFullscreen()
         || (m_tiled && m_workspace != nullptr && m_workspace->inTabGroup(this))) {
@@ -148,13 +150,22 @@ namespace umbriel {
     if (!m_mapped) {
       return;
     }
-    const int previousHeight = m_ssdFrame != nullptr ? m_ssdFrame->titleBarHeight() : 0;
-    if (previousHeight != titleBarHeight()) {
+    const int previousReservedHeight = m_ssdFrame != nullptr ? m_ssdFrame->reservedHeight() : 0;
+    const int previousVisualHeight = m_ssdFrame != nullptr ? m_ssdFrame->titleBarVisualHeight() : 0;
+    const bool previousOverlay = m_ssdFrame != nullptr && m_ssdFrame->titleBarIsOverlay();
+    if (previousReservedHeight != titleBarHeight()) {
       placementFactsChanged();
+    }
+    if (previousReservedHeight != titleBarHeight()
+        || previousVisualHeight != titleBarVisualHeight()
+        || previousOverlay != m_titleBarIsOverlay) {
       m_server->scheduleIpcWindowsEvent();
     }
-    if ((titleBarHeight() > 0 || !m_tiled) && m_ssdFrame == nullptr) {
-      m_ssdFrame = std::make_unique<SsdFrame>(chromeParent(), TabLabelCache::shared(), m_sceneTree);
+    if ((titleBarVisualHeight() > 0 || !m_tiled) && m_ssdFrame == nullptr) {
+      m_ssdFrame = std::make_unique<SsdFrame>(
+          chromeParent(), TabLabelCache::shared(), m_sceneTree, m_server->colorManager(),
+          wl_display_get_event_loop(m_server->display())
+      );
       // The backdrop node outlives the frame across remaps and mode changes; the new title fill belongs above it.
       if (wlr_scene_blur* backdrop = m_decoration.blurNode(); backdrop != nullptr) {
         wlr_scene_node_lower_to_bottom(&backdrop->node);
@@ -168,6 +179,7 @@ namespace umbriel {
         && hints.maxWidth == hints.minWidth
         && hints.maxHeight > 0
         && hints.maxHeight == hints.minHeight;
+    m_ssdFrame->setColorSource(m_titleBarColorSource);
     m_ssdFrame->setTitle(title() != nullptr ? title() : "");
     m_ssdFrame->setResizable(!m_tiled && !attachedUtility());
     m_ssdFrame->setMaximizeEnabled(!fixed);
@@ -180,6 +192,7 @@ namespace umbriel {
     applyBorderColors();
     m_ssdFrame->setBlurOptions(blurOptions());
     m_ssdFrame->setBlurLive(m_dragBlurLive);
+    m_ssdFrame->setContentSurface(rootSurface(), geometryBox());
     const wlr_box content =
         m_presentedBox.width > 0 && m_presentedBox.height > 0 ? m_presentedBox : committedContentBox();
     layoutChromeAttachment(content.width, content.height);
@@ -690,7 +703,8 @@ namespace umbriel {
         .contentHeight = contentHeight,
         .borderInset = borderInset(),
         .cornerRadius = m_maximizedToEdges ? 0 : decorationCornerRadius(),
-        .titleBarHeight = titleBarHeight(),
+        .titleBarHeight = titleBarVisualHeight(),
+        .titleBarIsOverlay = m_titleBarIsOverlay,
         .scale = output != nullptr ? output->wlr()->scale : 1.0F,
         .suppressed = !m_mapped || scheduledFullscreen() || currentFullscreen(),
     };

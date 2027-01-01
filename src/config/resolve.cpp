@@ -496,6 +496,9 @@ namespace umbriel {
       if (rule.titleBar) {
         resolved.titleBar = rule.titleBar;
       }
+      if (rule.titleBarIsOverlay) {
+        resolved.titleBarIsOverlay = rule.titleBarIsOverlay;
+      }
       if (rule.titleBarButtons) {
         resolved.titleBarButtons = rule.titleBarButtons;
       }
@@ -534,6 +537,9 @@ namespace umbriel {
       }
       if (rule.titleBarButtonBackground) {
         resolved.titleBarButtonBackground = rule.titleBarButtonBackground;
+      }
+      if (rule.titleBarColorSource) {
+        resolved.titleBarColorSource = rule.titleBarColorSource;
       }
       if (rule.borderColorFocused) {
         resolved.borderColorFocused = rule.borderColorFocused;
