@@ -108,6 +108,7 @@ unit_tests = [
   ['shortcut-labels', ['unit/shortcut_labels.cpp'], []],
   ['attached-edges', ['unit/attached_edges.cpp'], []],
   ['border-ring', ['unit/border_ring.cpp'], []],
+  ['drag-pill-geometry', ['unit/drag_pill_geometry.cpp'], []],
   ['ssd-frame-geometry', ['unit/ssd_frame_geometry.cpp'], []],
   ['title-bar-icon', ['unit/title_bar_icon.cpp'], [umbriel_core_dep]],
   ['floating', ['unit/floating.cpp'], []],
