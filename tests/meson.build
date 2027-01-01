@@ -106,6 +106,7 @@ unit_tests = [
   ['cheatsheet-rows', ['unit/cheatsheet_rows.cpp'], []],
   ['text-buffer', ['unit/text_buffer.cpp'], [umbriel_core_dep]],
   ['shortcut-labels', ['unit/shortcut_labels.cpp'], []],
+  ['attached-edges', ['unit/attached_edges.cpp'], []],
   ['border-ring', ['unit/border_ring.cpp'], []],
   ['ssd-frame-geometry', ['unit/ssd_frame_geometry.cpp'], []],
   ['title-bar-icon', ['unit/title_bar_icon.cpp'], [umbriel_core_dep]],

@@ -273,6 +273,7 @@ namespace umbriel {
     int decorationBorderWidth() const { return m_decoration.borderWidth(); }
     int decorationOuterBorderWidth() const { return m_decoration.outerBorderWidth(); }
     int decorationCornerRadius() const { return m_decoration.cornerRadius(); }
+    std::uint32_t decorationAttachedEdges() const { return m_decoration.attachedEdges(); }
     // Padding of this window's border preset, 0 without one.
     int borderEffectPadding() const { return m_effects.borderPadding(); }
     bool borderUnfocused();
@@ -780,6 +781,7 @@ namespace umbriel {
     void clearCaptureSources();
     void updateBorderGeometry();
     void updateBorderGeometry(int contentWidth, int contentHeight);
+    void setAttachedEdges(std::uint32_t edges);
     ClientSize chromeContentSize() const;
     // Lay the chrome attachment out around content of that size, which is remembered for later relayouts.
     void layoutChromeAttachment(int contentWidth, int contentHeight);
