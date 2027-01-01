@@ -34,6 +34,7 @@
 #include "util/time.h"
 
 #include <assert.h>
+#include <drm_fourcc.h>
 #include <math.h>
 #include <pixman.h>
 #include <stdio.h>
@@ -61,6 +62,7 @@
 
 #define DMABUF_FEEDBACK_DEBOUNCE_FRAMES 30
 #define HIGHLIGHT_DAMAGE_FADEOUT_TIME 250
+#define SCENE_DOWNSAMPLE_CACHE_MAX_BYTES (64ull * 1024 * 1024)
 
 struct wlr_scene_tree* wlr_scene_tree_from_node(struct wlr_scene_node* node) {
   assert(node->type == WLR_SCENE_NODE_TREE);
@@ -240,6 +242,7 @@ struct wlr_scene* wlr_scene_create(void) {
 
   wl_list_init(&scene->outputs);
   wl_list_init(&scene->cast_shadows);
+  wl_list_init(&scene->downsample_caches);
   wl_list_init(&scene->linux_dmabuf_v1_destroy.link);
   wl_list_init(&scene->gamma_control_manager_v1_destroy.link);
   wl_list_init(&scene->gamma_control_manager_v1_set_gamma.link);
@@ -1281,7 +1284,33 @@ static void scene_buffer_handle_renderer_destroy(struct wl_listener* listener, v
   scene_buffer_set_texture(scene_buffer, NULL);
 }
 
+static void scene_buffer_clear_downsample_cache(struct wlr_scene_buffer* scene_buffer) {
+  if (!wl_list_empty(&scene_buffer->downsample_cache.link)) {
+    struct wlr_scene* scene = scene_node_get_root(&scene_buffer->node);
+    wl_list_remove(&scene_buffer->downsample_cache.link);
+    wl_list_init(&scene_buffer->downsample_cache.link);
+    if (scene->downsample_cache_bytes >= scene_buffer->downsample_cache.bytes) {
+      scene->downsample_cache_bytes -= scene_buffer->downsample_cache.bytes;
+    } else {
+      scene->downsample_cache_bytes = 0;
+    }
+  }
+  if (scene_buffer->downsample_cache.texture != NULL) {
+    wlr_texture_destroy(scene_buffer->downsample_cache.texture);
+    scene_buffer->downsample_cache.texture = NULL;
+  }
+  if (scene_buffer->downsample_cache.fb != NULL) {
+    fx_framebuffer_destroy(scene_buffer->downsample_cache.fb);
+    scene_buffer->downsample_cache.fb = NULL;
+  }
+  scene_buffer->downsample_cache.bytes = 0;
+  scene_buffer->downsample_cache.static_hits = 0;
+  scene_buffer->downsample_cache.src_texture = NULL;
+  scene_buffer->downsample_cache.decode_transform = NULL;
+}
+
 static void scene_buffer_set_texture(struct wlr_scene_buffer* scene_buffer, struct wlr_texture* texture) {
+  scene_buffer_clear_downsample_cache(scene_buffer);
   wl_list_remove(&scene_buffer->renderer_destroy.link);
   wlr_texture_destroy(scene_buffer->texture);
   scene_buffer->texture = texture;
@@ -1324,6 +1353,7 @@ struct wlr_scene_buffer* wlr_scene_buffer_create(struct wlr_scene_tree* parent, 
   pixman_region32_init(&scene_buffer->opaque_region);
   wl_list_init(&scene_buffer->buffer_release.link);
   wl_list_init(&scene_buffer->renderer_destroy.link);
+  wl_list_init(&scene_buffer->downsample_cache.link);
   scene_buffer->opacity = 1;
   scene_buffer->luminance_multiplier = 1.0f;
 
@@ -1666,6 +1696,7 @@ void wlr_scene_buffer_set_decode_transform(
     wlr_color_transform_unref(scene_buffer->decode_transform);
   }
   scene_buffer->decode_transform = transform;
+  scene_buffer_clear_downsample_cache(scene_buffer);
   scene_node_update(&scene_buffer->node, NULL);
 }
 
@@ -2143,6 +2174,174 @@ bool scene_blur_node_effective(
   return true;
 }
 
+static bool scene_buffer_downsample_box(
+    struct wlr_scene_buffer* scene_buffer, const struct wlr_texture* texture, struct wlr_box dst_box,
+    enum wl_output_transform transform, struct wlr_output* output, const struct wlr_fbox* snapped_src_box,
+    struct wlr_fbox* sample_box
+) {
+  struct wlr_scene* scene = scene_node_get_root(&scene_buffer->node);
+  if (scene->preferred_scale_provider == NULL || scene_buffer->filter_mode != WLR_SCALE_FILTER_BILINEAR) {
+    return false;
+  }
+
+  struct wlr_fbox src_box = scene_buffer->src_box;
+  if (wlr_fbox_empty(&src_box)) {
+    src_box.width = texture->width;
+    src_box.height = texture->height;
+  }
+  const double src_x2 = src_box.x + src_box.width;
+  const double src_y2 = src_box.y + src_box.height;
+  const struct wlr_fbox full_sample_box = {
+      .x = ceil(src_box.x),
+      .y = ceil(src_box.y),
+      .width = floor(src_x2) - ceil(src_box.x),
+      .height = floor(src_y2) - ceil(src_box.y),
+  };
+  if (full_sample_box.width < 1.0 || full_sample_box.height < 1.0) {
+    return false;
+  }
+
+  int src_dst_width = dst_box.width;
+  int src_dst_height = dst_box.height;
+  wlr_output_transform_coords(transform, &src_dst_width, &src_dst_height);
+  if (scene_buffer->continuous_sampling) {
+    src_dst_width = scene_buffer->sampling_reference_width;
+    src_dst_height = scene_buffer->sampling_reference_height;
+  }
+  if (src_dst_width <= 0
+      || src_dst_height <= 0
+      || (snapped_src_box->width <= src_dst_width && snapped_src_box->height <= src_dst_height)
+      || snapped_src_box->width > 4.0 * src_dst_width
+      || snapped_src_box->height > 4.0 * src_dst_height) {
+    return false;
+  }
+
+  // Only the desktop scale policy can opt a client surface into area filtering.
+  // Keep the existing crop bounds and one-pixel damage expansion.
+  struct wlr_scene_surface* scene_surface = wlr_scene_surface_try_from_buffer(scene_buffer);
+  const bool downsample_box = scene_surface != NULL
+      && scene->preferred_scale_provider(output, scene_surface->surface, scene->preferred_scale_provider_data)
+             .supersampled;
+  // Whole textures already clamp to their edge; cropped box taps need the crop bounds.
+  if (downsample_box
+      && wlr_fbox_empty(sample_box)
+      && (src_box.x > 0.0 || src_box.y > 0.0 || src_x2 < texture->width || src_y2 < texture->height)) {
+    *sample_box = full_sample_box;
+  }
+  return downsample_box;
+}
+
+static bool fbox_equal(struct wlr_fbox a, struct wlr_fbox b) {
+  return a.x == b.x && a.y == b.y && a.width == b.width && a.height == b.height;
+}
+
+static bool luminances_equal(struct wlr_color_luminances a, struct wlr_color_luminances b) {
+  return a.min == b.min && a.max == b.max && a.reference == b.reference;
+}
+
+static bool primaries_equal(const struct wlr_color_primaries* a, const struct wlr_color_primaries* b) {
+  return a->red.x == b->red.x && a->red.y == b->red.y && a->green.x == b->green.x && a->green.y == b->green.y
+      && a->blue.x == b->blue.x && a->blue.y == b->blue.y && a->white.x == b->white.x && a->white.y == b->white.y;
+}
+
+static struct wlr_texture* scene_buffer_try_downsample_cache(
+    struct wlr_scene_buffer* scene_buffer, struct fx_render_pass* fx_pass,
+    const struct fx_render_texture_options* tex_options, int width, int height
+) {
+  if (width <= 0 || height <= 0) {
+    scene_buffer_clear_downsample_cache(scene_buffer);
+    return NULL;
+  }
+
+  struct wlr_scene* scene = scene_node_get_root(&scene_buffer->node);
+  const bool has_alpha = fx_get_texture(tex_options->base.texture)->has_alpha;
+  const bool color_managed = fx_pass->has_color_transform;
+  const enum wlr_color_transfer_function sdr_tf = fx_pass->sdr_tf;
+  const float lum_mult = tex_options->base.luminance_multiplier != NULL ? *tex_options->base.luminance_multiplier : 1.0f;
+  const struct wlr_color_luminances lums =
+      tex_options->luminances != NULL ? *tex_options->luminances : (struct wlr_color_luminances){0};
+
+  const bool key_match = scene_buffer->downsample_cache.src_texture == tex_options->base.texture
+      && fbox_equal(scene_buffer->downsample_cache.src_box, tex_options->base.src_box)
+      && fbox_equal(scene_buffer->downsample_cache.sample_box, tex_options->sample_box)
+      && scene_buffer->downsample_cache.width == width
+      && scene_buffer->downsample_cache.height == height
+      && scene_buffer->downsample_cache.transfer_function == tex_options->base.transfer_function
+      && tex_options->base.primaries != NULL
+      && primaries_equal(&scene_buffer->downsample_cache.primaries, tex_options->base.primaries)
+      && scene_buffer->downsample_cache.color_encoding == tex_options->base.color_encoding
+      && scene_buffer->downsample_cache.color_range == tex_options->base.color_range
+      && scene_buffer->downsample_cache.luminance_multiplier == lum_mult
+      && luminances_equal(scene_buffer->downsample_cache.luminances, lums)
+      && scene_buffer->downsample_cache.map_hdr_to_sdr == tex_options->map_hdr_to_sdr
+      && scene_buffer->downsample_cache.transfer_function_power == tex_options->transfer_function_power
+      && scene_buffer->downsample_cache.decode_transform == tex_options->decode_transform
+      && scene_buffer->downsample_cache.has_alpha == has_alpha
+      && scene_buffer->downsample_cache.color_managed == color_managed
+      && scene_buffer->downsample_cache.sdr_tf == sdr_tf;
+
+  if (!key_match) {
+    scene_buffer_clear_downsample_cache(scene_buffer);
+    scene_buffer->downsample_cache.src_texture = tex_options->base.texture;
+    scene_buffer->downsample_cache.src_box = tex_options->base.src_box;
+    scene_buffer->downsample_cache.sample_box = tex_options->sample_box;
+    scene_buffer->downsample_cache.width = width;
+    scene_buffer->downsample_cache.height = height;
+    scene_buffer->downsample_cache.transfer_function = tex_options->base.transfer_function;
+    if (tex_options->base.primaries != NULL) {
+      scene_buffer->downsample_cache.primaries = *tex_options->base.primaries;
+    }
+    scene_buffer->downsample_cache.color_encoding = tex_options->base.color_encoding;
+    scene_buffer->downsample_cache.color_range = tex_options->base.color_range;
+    scene_buffer->downsample_cache.luminance_multiplier = lum_mult;
+    scene_buffer->downsample_cache.luminances = lums;
+    scene_buffer->downsample_cache.map_hdr_to_sdr = tex_options->map_hdr_to_sdr;
+    scene_buffer->downsample_cache.transfer_function_power = tex_options->transfer_function_power;
+    scene_buffer->downsample_cache.decode_transform = tex_options->decode_transform;
+    scene_buffer->downsample_cache.has_alpha = has_alpha;
+    scene_buffer->downsample_cache.color_managed = color_managed;
+    scene_buffer->downsample_cache.sdr_tf = sdr_tf;
+    scene_buffer->downsample_cache.static_hits = 1;
+    return NULL;
+  }
+
+  if (scene_buffer->downsample_cache.texture != NULL) {
+    // Cache hit: refresh MRU position.
+    if (!wl_list_empty(&scene_buffer->downsample_cache.link)) {
+      wl_list_remove(&scene_buffer->downsample_cache.link);
+    }
+    wl_list_insert(&scene->downsample_caches, &scene_buffer->downsample_cache.link);
+    return scene_buffer->downsample_cache.texture;
+  }
+
+  // 2nd consecutive unchanged frame with matching key: promote into cache.
+  const uint32_t drm_format =
+      color_managed ? DRM_FORMAT_ABGR16161616F : (has_alpha ? DRM_FORMAT_ARGB8888 : DRM_FORMAT_XRGB8888);
+  const size_t bytes = (size_t)width * (size_t)height * (color_managed ? 8u : 4u);
+  if (bytes > SCENE_DOWNSAMPLE_CACHE_MAX_BYTES) {
+    return NULL;
+  }
+
+  while (!wl_list_empty(&scene->downsample_caches)
+         && scene->downsample_cache_bytes + bytes > SCENE_DOWNSAMPLE_CACHE_MAX_BYTES) {
+    struct wlr_scene_buffer* lru = wl_container_of(scene->downsample_caches.prev, lru, downsample_cache.link);
+    scene_buffer_clear_downsample_cache(lru);
+  }
+
+  if (!fx_render_pass_downsample_to_framebuffer(
+          fx_pass, &scene_buffer->downsample_cache.fb, &scene_buffer->downsample_cache.texture, width, height, drm_format,
+          tex_options
+      )) {
+    scene_buffer_clear_downsample_cache(scene_buffer);
+    return NULL;
+  }
+
+  scene_buffer->downsample_cache.bytes = bytes;
+  wl_list_insert(&scene->downsample_caches, &scene_buffer->downsample_cache.link);
+  scene->downsample_cache_bytes += bytes;
+  return scene_buffer->downsample_cache.texture;
+}
+
 void scene_entry_render(struct render_list_entry* entry, const struct render_data* data) {
   struct wlr_scene_node* node = entry->node;
   // Backdrop effects are not part of a window's shadow caster. Shadows are
@@ -2382,14 +2581,9 @@ void scene_entry_render(struct render_list_entry* entry, const struct render_dat
 
     struct wlr_fbox src_box, sample_box;
     scene_buffer_sampling_source(scene_buffer, dst_box, transform, &src_box, &sample_box);
-    const struct wlr_fbox crop = scene_buffer->sampling_source_crop;
-    if (!wlr_fbox_empty(&crop)) {
-      // Keep the base texture's texel alignment and sampling bounds, not those of the moving crop.
-      src_box.x += crop.x * src_box.width;
-      src_box.y += crop.y * src_box.height;
-      src_box.width *= crop.width;
-      src_box.height *= crop.height;
-    }
+    const bool downsample_box = scene_buffer_downsample_box(
+        scene_buffer, texture, dst_box, transform, data->output->output, &src_box, &sample_box
+    );
 
     struct fx_render_texture_options tex_options = {
         .base =
@@ -2416,6 +2610,7 @@ void scene_entry_render(struct render_list_entry* entry, const struct render_dat
         .corners = fx_corner_radii_scale(buffer_corners, data->scale),
         .clipped_region = {0},
         .sample_box = sample_box,
+        .downsample_box = downsample_box,
         .sampling_box = sampling_box,
         .sampling_clip_box = sampling_clip_box,
         .luminances = scene_buffer->luminances.reference > 0.0f ? &scene_buffer->luminances : NULL,
@@ -2426,6 +2621,45 @@ void scene_entry_render(struct render_list_entry* entry, const struct render_dat
         .transfer_function_power = scene_buffer->transfer_function_power,
         .decode_transform = scene_buffer->decode_transform,
     };
+
+    if (downsample_box) {
+      int cache_w = dst_box.width;
+      int cache_h = dst_box.height;
+      wlr_output_transform_coords(transform, &cache_w, &cache_h);
+      if (scene_buffer->continuous_sampling) {
+        cache_w = scene_buffer->sampling_reference_width;
+        cache_h = scene_buffer->sampling_reference_height;
+      }
+      struct wlr_texture* cached_tex =
+          scene_buffer_try_downsample_cache(scene_buffer, fx_pass, &tex_options, cache_w, cache_h);
+      if (cached_tex != NULL) {
+        tex_options.base.texture = cached_tex;
+        tex_options.base.src_box = (struct wlr_fbox){.x = 0, .y = 0, .width = cache_w, .height = cache_h};
+        tex_options.sample_box = (struct wlr_fbox){0};
+        tex_options.downsample_box = false;
+        tex_options.base.wait_timeline = NULL;
+        tex_options.base.wait_point = 0;
+        tex_options.base.transfer_function =
+            fx_pass->has_color_transform ? WLR_COLOR_TRANSFER_FUNCTION_EXT_LINEAR : 0;
+        tex_options.base.primaries = NULL;
+        tex_options.base.luminance_multiplier = NULL;
+        tex_options.luminances = NULL;
+        tex_options.map_hdr_to_sdr = false;
+        tex_options.transfer_function_power = 0.0f;
+        tex_options.decode_transform = NULL;
+      }
+    } else if (scene_buffer->downsample_cache.fb != NULL || scene_buffer->downsample_cache.static_hits > 0) {
+      scene_buffer_clear_downsample_cache(scene_buffer);
+    }
+
+    const struct wlr_fbox crop = scene_buffer->sampling_source_crop;
+    if (!wlr_fbox_empty(&crop)) {
+      // Keep the base texture's texel alignment and sampling bounds, not those of the moving crop.
+      tex_options.base.src_box.x += crop.x * tex_options.base.src_box.width;
+      tex_options.base.src_box.y += crop.y * tex_options.base.src_box.height;
+      tex_options.base.src_box.width *= crop.width;
+      tex_options.base.src_box.height *= crop.height;
+    }
 
     // TODO: Use the base wlr_render_pass_add_texture as a fast-path in the future
     fx_render_pass_add_texture(fx_pass, &tex_options);
@@ -2559,6 +2793,15 @@ void wlr_scene_set_color_manager_v1(struct wlr_scene* scene, struct wlr_color_ma
 
   scene->color_manager_v1_destroy.notify = scene_handle_color_manager_v1_destroy;
   wl_signal_add(&manager->events.destroy, &scene->color_manager_v1_destroy);
+}
+
+void wlr_scene_set_preferred_scale_provider(
+    struct wlr_scene* scene,
+    struct wlr_scene_surface_scale (*get)(struct wlr_output* output, struct wlr_surface* surface, void* data),
+    void* data
+) {
+  scene->preferred_scale_provider = get;
+  scene->preferred_scale_provider_data = data;
 }
 
 static void scene_output_handle_destroy(struct wlr_addon* addon) {

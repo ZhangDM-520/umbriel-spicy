@@ -49,6 +49,7 @@ struct wlr_linux_dmabuf_v1;
 struct wlr_gamma_control_manager_v1;
 struct wlr_color_manager_v1;
 struct wlr_output_state;
+struct fx_framebuffer;
 
 typedef bool (*wlr_scene_buffer_point_accepts_input_func_t)(struct wlr_scene_buffer* buffer, double* sx, double* sy);
 
@@ -139,6 +140,11 @@ struct wlr_scene_tree {
   struct wl_list children; // wlr_scene_node.link
 };
 
+struct wlr_scene_surface_scale {
+  double hint;
+  bool supersampled; // Explicit render scale above the logical output scale.
+};
+
 /** The root scene-graph node. */
 struct wlr_scene {
   struct wlr_scene_tree tree;
@@ -174,10 +180,19 @@ struct wlr_scene {
     struct wl_list cast_shadows; // animation_shadow.link
     uint64_t cast_shadow_clock;  // last animation_shadow.source_serial handed out
 
+    struct wl_list downsample_caches; // wlr_scene_buffer.downsample_cache.link (MRU at head)
+    size_t downsample_cache_bytes;
+
     // Node updates deferred by umbrielfx_scene_begin_update_batch().
     int update_batch_depth;
     pixman_region32_t batch_update_region;
     pixman_region32_t batch_damage;
+    // May be NULL: the scale clients should render at for a surface presented
+    // on a given output (its render scale, which may depend on the surface).
+    struct wlr_scene_surface_scale (*preferred_scale_provider)(
+        struct wlr_output* output, struct wlr_surface* surface, void* data
+    );
+    void* preferred_scale_provider_data;
   } WLR_PRIVATE;
 };
 
@@ -400,6 +415,31 @@ struct wlr_scene_buffer {
   int sampling_reference_width, sampling_reference_height;
   // Normalized crop relative to the texel-snapped source box. Empty means uncropped.
   struct wlr_fbox sampling_source_crop;
+
+  // Lazy prefiltered 1x downsample cache for static supersampled buffers.
+  struct {
+    struct wl_list link; // wlr_scene.downsample_caches
+    struct fx_framebuffer* fb;
+    struct wlr_texture* texture;
+    size_t bytes;
+    uint32_t static_hits;
+    struct wlr_texture* src_texture;
+    struct wlr_fbox src_box;
+    struct wlr_fbox sample_box;
+    int width, height;
+    enum wlr_color_transfer_function transfer_function;
+    struct wlr_color_primaries primaries;
+    enum wlr_color_encoding color_encoding;
+    enum wlr_color_range color_range;
+    float luminance_multiplier;
+    struct wlr_color_luminances luminances;
+    bool map_hdr_to_sdr;
+    float transfer_function_power;
+    struct wlr_color_transform* decode_transform;
+    bool has_alpha;
+    bool color_managed;
+    enum wlr_color_transfer_function sdr_tf;
+  } downsample_cache;
 };
 
 /** A viewport for an output in the scene-graph */
@@ -698,6 +738,24 @@ void wlr_scene_set_gamma_control_manager_v1(
  * Asserts that a struct wlr_color_manager_v1 hasn't already been set for the scene.
  */
 void wlr_scene_set_color_manager_v1(struct wlr_scene* scene, struct wlr_color_manager_v1* manager);
+
+/**
+ * Overrides the preferred client scale derived when a surface's outputs
+ * change. `get` answers with the scale clients should render at for the given
+ * output; non-positive hints exclude that output from the derivation. A
+ * scene without a provider is a render-only mirror: it keeps output membership
+ * for frame pacing but publishes no scale hints to its surfaces' clients.
+ */
+void wlr_scene_set_preferred_scale_provider(
+    struct wlr_scene* scene,
+    struct wlr_scene_surface_scale (*get)(struct wlr_output* output, struct wlr_surface* surface, void* data),
+    void* data
+);
+
+/** Re-send client scale hints, using fallback_output before a surface enters an output. */
+void wlr_scene_notify_surface_scale(
+    struct wlr_scene* scene, struct wlr_surface* surface, struct wlr_output* fallback_output
+);
 
 /**
  * Add a node displaying nothing but its children.

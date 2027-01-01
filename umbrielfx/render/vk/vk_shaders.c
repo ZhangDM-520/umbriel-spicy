@@ -22,14 +22,22 @@
 #include "vk_quad_round_frag_spv.h"
 #include "vk_shell_blur_frag_spv.h"
 #include "vk_shell_fill_frag_spv.h"
-#include "vk_tex_s1_e0_c0_frag_spv.h"
-#include "vk_tex_s1_e0_c1_frag_spv.h"
-#include "vk_tex_s1_e1_c0_frag_spv.h"
-#include "vk_tex_s1_e1_c1_frag_spv.h"
-#include "vk_tex_s2_e0_c0_frag_spv.h"
-#include "vk_tex_s2_e0_c1_frag_spv.h"
-#include "vk_tex_s2_e1_c0_frag_spv.h"
-#include "vk_tex_s2_e1_c1_frag_spv.h"
+#include "vk_tex_s1_e0_c0_d0_frag_spv.h"
+#include "vk_tex_s1_e0_c0_d1_frag_spv.h"
+#include "vk_tex_s1_e0_c1_d0_frag_spv.h"
+#include "vk_tex_s1_e0_c1_d1_frag_spv.h"
+#include "vk_tex_s1_e1_c0_d0_frag_spv.h"
+#include "vk_tex_s1_e1_c0_d1_frag_spv.h"
+#include "vk_tex_s1_e1_c1_d0_frag_spv.h"
+#include "vk_tex_s1_e1_c1_d1_frag_spv.h"
+#include "vk_tex_s2_e0_c0_d0_frag_spv.h"
+#include "vk_tex_s2_e0_c0_d1_frag_spv.h"
+#include "vk_tex_s2_e0_c1_d0_frag_spv.h"
+#include "vk_tex_s2_e0_c1_d1_frag_spv.h"
+#include "vk_tex_s2_e1_c0_d0_frag_spv.h"
+#include "vk_tex_s2_e1_c0_d1_frag_spv.h"
+#include "vk_tex_s2_e1_c1_d0_frag_spv.h"
+#include "vk_tex_s2_e1_c1_d1_frag_spv.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -79,14 +87,22 @@ bool fx_vk_shaders_init(struct fx_vk_shaders* shaders, struct fx_vk_device* vk) 
   LOAD_MOD(FX_VK_SHADER_SHELL_BLUR, vk_shell_blur_frag_spv);
   LOAD_MOD(FX_VK_SHADER_SHELL_FILL, vk_shell_fill_frag_spv);
 
-  LOAD_MOD(FX_VK_SHADER_TEX_BASE + 0, vk_tex_s1_e0_c0_frag_spv);
-  LOAD_MOD(FX_VK_SHADER_TEX_BASE + 1, vk_tex_s1_e0_c1_frag_spv);
-  LOAD_MOD(FX_VK_SHADER_TEX_BASE + 2, vk_tex_s1_e1_c0_frag_spv);
-  LOAD_MOD(FX_VK_SHADER_TEX_BASE + 3, vk_tex_s1_e1_c1_frag_spv);
-  LOAD_MOD(FX_VK_SHADER_TEX_BASE + 4, vk_tex_s2_e0_c0_frag_spv);
-  LOAD_MOD(FX_VK_SHADER_TEX_BASE + 5, vk_tex_s2_e0_c1_frag_spv);
-  LOAD_MOD(FX_VK_SHADER_TEX_BASE + 6, vk_tex_s2_e1_c0_frag_spv);
-  LOAD_MOD(FX_VK_SHADER_TEX_BASE + 7, vk_tex_s2_e1_c1_frag_spv);
+  LOAD_MOD(FX_VK_SHADER_TEX_BASE + 0, vk_tex_s1_e0_c0_d0_frag_spv);
+  LOAD_MOD(FX_VK_SHADER_TEX_BASE + 1, vk_tex_s1_e0_c0_d1_frag_spv);
+  LOAD_MOD(FX_VK_SHADER_TEX_BASE + 2, vk_tex_s1_e0_c1_d0_frag_spv);
+  LOAD_MOD(FX_VK_SHADER_TEX_BASE + 3, vk_tex_s1_e0_c1_d1_frag_spv);
+  LOAD_MOD(FX_VK_SHADER_TEX_BASE + 4, vk_tex_s1_e1_c0_d0_frag_spv);
+  LOAD_MOD(FX_VK_SHADER_TEX_BASE + 5, vk_tex_s1_e1_c0_d1_frag_spv);
+  LOAD_MOD(FX_VK_SHADER_TEX_BASE + 6, vk_tex_s1_e1_c1_d0_frag_spv);
+  LOAD_MOD(FX_VK_SHADER_TEX_BASE + 7, vk_tex_s1_e1_c1_d1_frag_spv);
+  LOAD_MOD(FX_VK_SHADER_TEX_BASE + 8, vk_tex_s2_e0_c0_d0_frag_spv);
+  LOAD_MOD(FX_VK_SHADER_TEX_BASE + 9, vk_tex_s2_e0_c0_d1_frag_spv);
+  LOAD_MOD(FX_VK_SHADER_TEX_BASE + 10, vk_tex_s2_e0_c1_d0_frag_spv);
+  LOAD_MOD(FX_VK_SHADER_TEX_BASE + 11, vk_tex_s2_e0_c1_d1_frag_spv);
+  LOAD_MOD(FX_VK_SHADER_TEX_BASE + 12, vk_tex_s2_e1_c0_d0_frag_spv);
+  LOAD_MOD(FX_VK_SHADER_TEX_BASE + 13, vk_tex_s2_e1_c0_d1_frag_spv);
+  LOAD_MOD(FX_VK_SHADER_TEX_BASE + 14, vk_tex_s2_e1_c1_d0_frag_spv);
+  LOAD_MOD(FX_VK_SHADER_TEX_BASE + 15, vk_tex_s2_e1_c1_d1_frag_spv);
 
   if (vk->has_storage_image_write_without_format && vk->blur_comp_pipe_layout != VK_NULL_HANDLE) {
     shaders->blur_comp = fx_vk_create_shader_module(vk, vk_blur_compute_comp_spv, sizeof(vk_blur_compute_comp_spv));

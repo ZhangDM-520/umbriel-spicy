@@ -2213,7 +2213,7 @@ static bool fx_pass_promote_to_blend_buffer(struct fx_render_pass* pass) {
         struct fx_vk_sampler_binding samplers[FX_VK_MAX_SAMPLERS] = {
             [0] = {.image = &output->image, .nearest = true},
         };
-        enum fx_vk_shader_id shader_id = fx_vk_tex_shader_id(1, false, false);
+        enum fx_vk_shader_id shader_id = fx_vk_tex_shader_id(1, false, false, false);
         if (!vk_draw_quad(
                 pass, &blend_fb->image, shader_id, FX_VK_BLEND_NONE, &vert, &frag, sizeof(frag), samplers, &box,
                 copy_region
@@ -4201,14 +4201,23 @@ void fx_render_pass_add_texture(struct fx_render_pass* pass, const struct fx_ren
       || !fx_corner_fradii_is_empty(&fx_options->corners)
       || clipped_fregion_is_valid(&fx_options->clipped_region);
   bool use_clamp = !wlr_fbox_empty(&fx_options->sample_box);
+  bool use_box = fx_options->downsample_box;
   int source = texture->has_alpha ? 1 : 2; // 1 = RGBA, 2 = RGBX
-  enum fx_vk_shader_id shader_id = fx_vk_tex_shader_id(source, use_effects, use_clamp);
+  enum fx_vk_shader_id shader_id = fx_vk_tex_shader_id(source, use_effects, use_clamp, use_box);
 
   struct wlr_box dst_box;
   struct wlr_fbox src_fbox;
   wlr_render_texture_options_get_src_box(options, &src_fbox);
   wlr_render_texture_options_get_dst_box(options, &dst_box);
   float alpha = wlr_render_texture_options_get_alpha(options);
+
+  float box_ratio_x = 1.0f, box_ratio_y = 1.0f;
+  if (use_box) {
+    int dst_width = dst_box.width, dst_height = dst_box.height;
+    wlr_output_transform_coords(options->transform, &dst_width, &dst_height);
+    box_ratio_x = fmax(src_fbox.width / dst_width, 1.0);
+    box_ratio_y = fmax(src_fbox.height / dst_height, 1.0);
+  }
 
   const struct wlr_box* clip_box = &dst_box;
   if (!wlr_box_empty(fx_options->clip_box)) {
@@ -4337,6 +4346,16 @@ void fx_render_pass_add_texture(struct fx_render_pass* pass, const struct fx_ren
   frag.map_hdr_to_sdr = fx_options->map_hdr_to_sdr ? 1 : 0;
   frag.source_lut_dim = source_lut != NULL ? source_lut->dim : 0.0F;
   frag.discard_transparent = fx_options->discard_transparent;
+  if (use_box) {
+    // A passthrough draw converts nothing, so its content already sits in the pass's target space: an SDR
+    // swapchain, which the compositor writes sRGB-encoded, or extended linear behind colour management. The box
+    // average needs that curve, which the collapsed source_tf no longer carries.
+    frag.box_ratio[0] = box_ratio_x;
+    frag.box_ratio[1] = box_ratio_y;
+    frag.box_texture_size[0] = (float)options->texture->width;
+    frag.box_texture_size[1] = (float)options->texture->height;
+    frag.box_tf = color_passthrough ? (int32_t)target_tf : 0;
+  }
   if (use_clamp) {
     memcpy(frag.sample_bounds, sample_bounds, sizeof(sample_bounds));
   }
@@ -6276,6 +6295,66 @@ void fx_render_pass_release_shadow_caster(struct fx_render_pass* pass, struct wl
     fx_scratch_release(pass->fx_offscreen_buffers, pass->shadow_caster_fb);
     pass->shadow_caster_fb = NULL;
   }
+}
+
+bool fx_render_pass_downsample_to_framebuffer(
+    struct fx_render_pass* pass, struct fx_framebuffer** fb, struct wlr_texture** out_texture, int width, int height,
+    uint32_t drm_format, const struct fx_render_texture_options* src_options
+) {
+  if (pass == NULL || pass->vk_state == NULL || pass->vk_state->failed || width <= 0 || height <= 0) {
+    return false;
+  }
+  struct fx_renderer* renderer = pass->buffer->renderer;
+  bool failed = false;
+  fx_framebuffer_get_or_create_custom(renderer, NULL, width, height, drm_format, fb, &failed);
+  if (failed || *fb == NULL) {
+    return false;
+  }
+  if (*out_texture != NULL) {
+    wlr_texture_destroy(*out_texture);
+    *out_texture = NULL;
+  }
+  *out_texture = fx_texture_from_framebuffer(renderer, *fb, (*fb)->buffer);
+  if (*out_texture == NULL) {
+    return false;
+  }
+
+  struct fx_framebuffer* saved_buffer = pass->buffer;
+  const bool saved_suppress_updated = pass->suppress_updated;
+  const bool saved_suppress_capture = pass->suppress_capture_draws;
+  const bool saved_direct_output_xform = pass->direct_output_xform;
+  const struct temp_viewport vp = temp_viewport_begin(pass, width, height);
+
+  pass->buffer = *fb;
+  pass->suppress_updated = true;
+  pass->suppress_capture_draws = true;
+  pass->direct_output_xform = false;
+
+  struct fx_render_texture_options pop_opts = *src_options;
+  pop_opts.base.dst_box = (struct wlr_box){.x = 0, .y = 0, .width = width, .height = height};
+  pop_opts.base.transform = WL_OUTPUT_TRANSFORM_NORMAL;
+  pop_opts.base.clip = NULL;
+  pop_opts.base.alpha = NULL;
+  pop_opts.base.filter_mode = WLR_SCALE_FILTER_BILINEAR;
+  pop_opts.base.blend_mode = WLR_RENDER_BLEND_MODE_NONE;
+  pop_opts.clip_box = NULL;
+  pop_opts.corners = (struct fx_corner_fradii){0};
+  pop_opts.clipped_region = (struct clipped_fregion){0};
+  pop_opts.sampling_box = (struct wlr_fbox){0};
+  pop_opts.sampling_clip_box = (struct wlr_fbox){0};
+  pop_opts.downsample_box = true;
+  pop_opts.region_mask = NULL;
+  pop_opts.discard_transparent = 0.0f;
+
+  fx_render_pass_add_texture(pass, &pop_opts);
+
+  pass->buffer = saved_buffer;
+  pass->suppress_updated = saved_suppress_updated;
+  pass->suppress_capture_draws = saved_suppress_capture;
+  pass->direct_output_xform = saved_direct_output_xform;
+  temp_viewport_end(pass, &vp);
+
+  return !pass->vk_state->failed;
 }
 
 void fx_renderer_fail_effect_capture_for_test(struct wlr_renderer* renderer, bool fail) {

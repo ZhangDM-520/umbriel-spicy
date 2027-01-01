@@ -17,6 +17,9 @@
 #ifndef SAMPLE_CLAMP
 #define SAMPLE_CLAMP 0
 #endif
+#ifndef DOWNSAMPLE
+#define DOWNSAMPLE 0
+#endif
 
 layout(location = 0) in vec2 v_texcoord;
 layout(location = 0) out vec4 out_color;
@@ -49,14 +52,16 @@ layout(set = 0, binding = 1, std140) uniform FragUBO {
   float clip_radius_bottom_right;
   mat4 region_mask_matrix;
   int has_region_mask;
+  int box_tf;
+  vec2 box_ratio;
+  vec2 box_texture_size;
   int _pad0;
   int _pad1;
-  int _pad2;
   mat4 output_matrix;
   int output_inverse_eotf;
   int apply_output_xform;
+  int _pad2;
   int _pad3;
-  int _pad4;
 };
 
 layout(set = 0, binding = 2) uniform sampler2D tex;
@@ -94,10 +99,10 @@ vec4 sample_texel(vec2 uv) {
 #endif
 }
 
-float srgb_channel_to_linear(float x) { return x > 0.04045 ? pow((x + 0.055) / 1.055, 2.4) : x / 12.92; }
-
 vec3 srgb_color_to_linear(vec3 color) {
-  return vec3(srgb_channel_to_linear(color.r), srgb_channel_to_linear(color.g), srgb_channel_to_linear(color.b));
+  vec3 lo = color / 12.92;
+  vec3 hi = pow(max((color + 0.055) / 1.055, vec3(0.0)), vec3(2.4));
+  return mix(lo, hi, greaterThan(color, vec3(0.04045)));
 }
 
 vec3 pq_color_to_linear(vec3 color) {
@@ -123,10 +128,10 @@ vec3 bt1886_color_to_linear(vec3 color) {
   return (luminance - l_min) / (l_max - l_min);
 }
 
-float linear_channel_to_srgb(float x) { return x > 0.0031308 ? 1.055 * pow(x, 1.0 / 2.4) - 0.055 : 12.92 * x; }
-
 vec3 linear_color_to_srgb(vec3 color) {
-  return vec3(linear_channel_to_srgb(color.r), linear_channel_to_srgb(color.g), linear_channel_to_srgb(color.b));
+  vec3 lo = 12.92 * color;
+  vec3 hi = 1.055 * pow(max(color, vec3(0.0)), vec3(1.0 / 2.4)) - 0.055;
+  return mix(lo, hi, greaterThan(color, vec3(0.0031308)));
 }
 
 float unpack_source_lut(vec2 encoded) {
@@ -164,36 +169,36 @@ vec3 hdr_to_sdr(vec3 color) {
   return color * (mapped_peak / peak);
 }
 
-vec4 convert_color(vec4 color) {
-  if (source_tf == TRANSFER_FUNCTION_PASSTHROUGH) {
-    return color;
-  }
+vec3 straight_rgb(vec4 color) { return color.a == 0.0 ? vec3(0.0) : color.rgb / color.a; }
 
-  float color_alpha = color.a;
-  vec3 rgb = color_alpha == 0.0 ? vec3(0.0) : color.rgb / color_alpha;
+vec3 decode_rgb(vec3 rgb, int tf) {
   // Extended-linear negative channels carry colors outside the source gamut.
   // Preserve them through the primary conversion and linear blend buffer.
-  if (source_tf != TRANSFER_FUNCTION_EXT_LINEAR) {
+  if (tf != TRANSFER_FUNCTION_EXT_LINEAR) {
     rgb = max(rgb, vec3(0.0));
   }
 
-  if (source_tf == TRANSFER_FUNCTION_ICC_LUT) {
+  if (tf == TRANSFER_FUNCTION_ICC_LUT) {
     // The inverse atlas packs extended linear sRGB in [-1, 2].
     rgb = sample_icc_lut(source_lut, source_lut_dim, rgb) * 3.0 - 1.0;
-  } else if (source_tf == TRANSFER_FUNCTION_LUT) {
+  } else if (tf == TRANSFER_FUNCTION_LUT) {
     rgb = vec3(sample_source_lut(rgb.r, 0.0), sample_source_lut(rgb.g, 1.0), sample_source_lut(rgb.b, 2.0));
-  } else if (source_tf == TRANSFER_FUNCTION_SRGB) {
+  } else if (tf == TRANSFER_FUNCTION_SRGB) {
     rgb = srgb_color_to_linear(rgb);
-  } else if (source_tf == TRANSFER_FUNCTION_ST2084_PQ) {
+  } else if (tf == TRANSFER_FUNCTION_ST2084_PQ) {
     rgb = pq_color_to_linear(rgb);
-  } else if (source_tf == TRANSFER_FUNCTION_GAMMA22) {
+  } else if (tf == TRANSFER_FUNCTION_GAMMA22) {
     rgb = pow(rgb, vec3(2.2));
-  } else if (source_tf == TRANSFER_FUNCTION_POWER) {
+  } else if (tf == TRANSFER_FUNCTION_POWER) {
     rgb = pow(rgb, vec3(source_tf_power));
-  } else if (source_tf == TRANSFER_FUNCTION_BT1886) {
+  } else if (tf == TRANSFER_FUNCTION_BT1886) {
     rgb = bt1886_color_to_linear(rgb);
   }
 
+  return rgb;
+}
+
+vec3 encode_rgb(vec3 rgb) {
   rgb *= lum_multiplier;
   rgb = mat3(primaries_matrix) * rgb;
   if (map_hdr_to_sdr != 0) {
@@ -205,11 +210,149 @@ vec4 convert_color(vec4 color) {
     rgb = linear_color_to_gamma22(rgb);
   }
 
-  return vec4(rgb * color_alpha, color_alpha);
+  return rgb;
+}
+
+#if DOWNSAMPLE
+vec4 sample_linear_tf(vec2 uv, int tf) {
+#if SOURCE == SOURCE_TEXTURE_RGBX
+  vec3 rgb = texture(tex, SAMPLE_AT(uv)).rgb;
+  if (tf == TRANSFER_FUNCTION_SRGB) {
+    return vec4(srgb_color_to_linear(max(rgb, vec3(0.0))), 1.0);
+  }
+  return vec4(decode_rgb(rgb, tf), 1.0);
+#else
+  vec4 color = sample_texel(uv);
+  if (tf == TRANSFER_FUNCTION_SRGB) {
+    return vec4(srgb_color_to_linear(max(straight_rgb(color), vec3(0.0))) * color.a, color.a);
+  }
+  return vec4(decode_rgb(straight_rgb(color), tf) * color.a, color.a);
+#endif
+}
+
+vec4 encode_linear(vec4 color) {
+#if SOURCE == SOURCE_TEXTURE_RGBX
+  vec3 rgb = color.rgb;
+  if (source_tf != TRANSFER_FUNCTION_PASSTHROUGH) {
+    rgb = encode_rgb(rgb);
+  } else if (box_tf == TRANSFER_FUNCTION_SRGB) {
+    rgb = linear_color_to_srgb(max(rgb, vec3(0.0)));
+  }
+  return vec4(rgb, 1.0);
+#else
+  vec3 rgb = straight_rgb(color);
+  if (source_tf != TRANSFER_FUNCTION_PASSTHROUGH) {
+    rgb = encode_rgb(rgb);
+  } else if (box_tf == TRANSFER_FUNCTION_SRGB) {
+    rgb = linear_color_to_srgb(max(rgb, vec3(0.0)));
+  }
+  return vec4(rgb * color.a, color.a);
+#endif
+}
+
+// A four-texel footprint can straddle five texels when its edge is fractional.
+void box_axis_sample(int index, float ratio, float coord, float size, out float uv, out float weight) {
+  float lo = coord * size - 0.5 * ratio;
+  float texel = floor(lo) + float(index);
+  weight = min(lo + ratio, texel + 1.0) - max(lo, texel);
+  uv = (texel + 0.5) / size;
+}
+
+vec4 sample_box() {
+  int tf = source_tf == TRANSFER_FUNCTION_PASSTHROUGH ? box_tf : source_tf;
+  float inv_area = 1.0 / (box_ratio.x * box_ratio.y);
+
+  // Fast path for <= 2.0x downsampling (e.g., 1.25x, 1.5x, 1.75x, 2.0x):
+  // precompute at most 3 taps per axis once, with an unrolled 2x2 path when
+  // the third tap has zero weight (100% of pixels at exact 1.5x and 2.0x).
+  if (box_ratio.x <= 2.0 && box_ratio.y <= 2.0) {
+    vec2 inv_size = 1.0 / box_texture_size;
+    vec2 lo = v_texcoord * box_texture_size - 0.5 * box_ratio;
+    vec2 hi = lo + box_ratio;
+    vec2 t0 = floor(lo);
+
+    vec2 uv0 = (t0 + 0.5) * inv_size;
+    vec2 uv1 = uv0 + inv_size;
+    vec2 uv2 = uv0 + 2.0 * inv_size;
+
+    vec2 w0 = min(hi, t0 + 1.0) - lo;
+    vec2 w1 = max(min(hi, t0 + 2.0) - (t0 + 1.0), 0.0);
+    vec2 w2 = max(hi - (t0 + 2.0), 0.0);
+
+    vec4 acc;
+    if (w2.x == 0.0 && w2.y == 0.0) {
+      vec4 row0 = w0.x * sample_linear_tf(vec2(uv0.x, uv0.y), tf) +
+                  w1.x * sample_linear_tf(vec2(uv1.x, uv0.y), tf);
+      vec4 row1 = w0.x * sample_linear_tf(vec2(uv0.x, uv1.y), tf) +
+                  w1.x * sample_linear_tf(vec2(uv1.x, uv1.y), tf);
+      acc = w0.y * row0 + w1.y * row1;
+    } else {
+      float uv_x[3] = float[3](uv0.x, uv1.x, uv2.x);
+      float w_x[3] = float[3](w0.x, w1.x, w2.x);
+      float uv_y[3] = float[3](uv0.y, uv1.y, uv2.y);
+      float w_y[3] = float[3](w0.y, w1.y, w2.y);
+      acc = vec4(0.0);
+      for (int y = 0; y < 3; y++) {
+        if (w_y[y] <= 0.0) {
+          continue;
+        }
+        vec4 row = vec4(0.0);
+        for (int x = 0; x < 3; x++) {
+          if (w_x[x] <= 0.0) {
+            continue;
+          }
+          row += w_x[x] * sample_linear_tf(vec2(uv_x[x], uv_y[y]), tf);
+        }
+        acc += w_y[y] * row;
+      }
+    }
+    return encode_linear(acc * inv_area);
+  }
+
+  float uv_x[5];
+  float w_x[5];
+  for (int x = 0; x < 5; x++) {
+    box_axis_sample(x, box_ratio.x, v_texcoord.x, box_texture_size.x, uv_x[x], w_x[x]);
+  }
+
+  vec4 acc = vec4(0.0);
+  for (int y = 0; y < 5; y++) {
+    float uv_y, weight_y;
+    box_axis_sample(y, box_ratio.y, v_texcoord.y, box_texture_size.y, uv_y, weight_y);
+    if (weight_y <= 0.0) {
+      continue;
+    }
+    vec4 row = vec4(0.0);
+    for (int x = 0; x < 5; x++) {
+      if (w_x[x] <= 0.0) {
+        continue;
+      }
+      row += w_x[x] * sample_linear_tf(vec2(uv_x[x], uv_y), tf);
+    }
+    acc += weight_y * row;
+  }
+  return encode_linear(acc * inv_area);
+}
+#endif
+
+// Source color converted for the pass. Downsampling averages the box in linear
+// light: averaging encoded values darkens every partially covered pixel, which
+// thins light text on dark backgrounds and fattens dark text on light ones.
+vec4 sample_converted() {
+#if DOWNSAMPLE
+  return sample_box();
+#else
+  vec4 color = sample_texel(v_texcoord);
+  if (source_tf == TRANSFER_FUNCTION_PASSTHROUGH) {
+    return color;
+  }
+  vec3 rgb = encode_rgb(decode_rgb(straight_rgb(color), source_tf));
+  return vec4(rgb * color.a, color.a);
+#endif
 }
 
 void main() {
-  vec4 color = convert_color(sample_texel(v_texcoord));
+  vec4 color = sample_converted();
 #if EFFECTS
   float quad_corner_alpha =
       corner_alpha(size, position, false, radius_top_left, radius_top_right, radius_bottom_left, radius_bottom_right);

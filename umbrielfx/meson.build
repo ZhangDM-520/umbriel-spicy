@@ -182,16 +182,19 @@ vk_spirv_specs = [
 foreach src_id : [1, 2]
   foreach eff : [0, 1]
     foreach clamp : [0, 1]
-      vk_spirv_specs += [[
-        'vk_tex_s@0@_e@1@_c@2@_frag'.format(src_id, eff, clamp),
-        'tex.frag',
-        'frag',
-        [
-          '-DSOURCE=@0@'.format(src_id),
-          '-DHAS_EFFECTS=@0@'.format(eff),
-          '-DSAMPLE_CLAMP=@0@'.format(clamp),
-        ],
-      ]]
+      foreach ds : [0, 1]
+        vk_spirv_specs += [[
+          'vk_tex_s@0@_e@1@_c@2@_d@3@_frag'.format(src_id, eff, clamp, ds),
+          'tex.frag',
+          'frag',
+          [
+            '-DSOURCE=@0@'.format(src_id),
+            '-DHAS_EFFECTS=@0@'.format(eff),
+            '-DSAMPLE_CLAMP=@0@'.format(clamp),
+            '-DDOWNSAMPLE=@0@'.format(ds),
+          ],
+        ]]
+      endforeach
     endforeach
   endforeach
 endforeach
@@ -301,6 +304,9 @@ if build_tests
     'optimized-blur-encoded-cache',
     'optimized-blur-size-change',
     'optimized-blur-copy-failure',
+    'box-downsample-curves',
+    'box-downsample-area',
+    'box-downsample-cache',
     'gamma22-to-srgb',
     'pq-roundtrip',
     'bt2020-to-srgb',
@@ -374,6 +380,22 @@ if build_tests
   test(
     'capture-pacing',
     umbrielfx_capture_pacing_test,
+    suite: 'umbrielfx',
+  )
+
+  umbrielfx_scale_hints_test = executable(
+    'umbrielfx-scale-hints-test',
+    'tests/scale_hints.c',
+    c_args: umbrielfx_c_args,
+    dependencies: umbrielfx_deps,
+    include_directories: [umbrielfx_inc, umbrielfx_internal_inc],
+    link_with: umbrielfx_lib,
+    build_by_default: false,
+  )
+
+  test(
+    'scale-hints',
+    umbrielfx_scale_hints_test,
     suite: 'umbrielfx',
   )
 
