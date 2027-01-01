@@ -325,6 +325,7 @@ if build_tests
     'sdr-composition-10bit-selection',
     'sdr-composition-alpha-copy',
     'direct-output-xform',
+    'prepass-linear-blend-planning',
   ]
     test(
       'color-' + case_name,

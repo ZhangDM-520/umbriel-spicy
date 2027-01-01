@@ -28,6 +28,10 @@ enum wlr_color_transfer_function fx_output_get_sdr_transfer_function(struct wlr_
 
 bool fx_renderer_sdr_direct_matches_composition(struct wlr_buffer* buffer);
 bool fx_renderer_optimized_blur_ready(struct wlr_output* output, struct wlr_buffer* buffer, bool needs_no_blur);
+struct wlr_render_pass* fx_renderer_begin_output_buffer_pass_with_hint(
+    struct wlr_output* output, struct wlr_buffer* buffer, const struct wlr_buffer_pass_options* options,
+    bool offscreen_composition, bool prefer_blend_buffer
+);
 
 struct fx_renderer_stats {
   uint64_t alloc_count;

@@ -2125,15 +2125,15 @@ static struct fx_framebuffer* fx_pass_acquire_blend_buffer(
     enum wlr_color_transfer_function sdr_tf, bool* out_needs_full_damage
 ) {
   struct fx_renderer* renderer = output->renderer;
-  struct wlr_allocator* allocator = output_buffers != NULL ? output_buffers->allocator : renderer->allocator;
   struct wlr_buffer* wlr_buffer = output->buffer;
   struct fx_framebuffer** blend_buffer =
       output_buffers != NULL ? &output_buffers->blend_buffer : &output->blend_buffer;
   const bool needs_full_damage =
       blend_buffer_needs_full_damage(output_buffers, *blend_buffer, wlr_buffer->width, wlr_buffer->height, sdr_tf);
   bool failed = false;
+  // Render-only intermediate; Vulkan-owned optimal allocation enables DCC.
   fx_framebuffer_get_or_create_custom(
-      renderer, allocator, wlr_buffer->width, wlr_buffer->height, DRM_FORMAT_ABGR16161616F, blend_buffer, &failed
+      renderer, NULL, wlr_buffer->width, wlr_buffer->height, DRM_FORMAT_ABGR16161616F, blend_buffer, &failed
   );
   if (failed || *blend_buffer == NULL || (*blend_buffer)->image.view == VK_NULL_HANDLE) {
     if (output_buffers != NULL) {
@@ -6289,7 +6289,7 @@ void fx_renderer_split_blur_composite_for_test(struct wlr_renderer* renderer, bo
 struct fx_render_pass* fx_begin_buffer_pass(
     struct fx_framebuffer* buffer, struct fx_render_timer* timer, struct wlr_drm_syncobj_timeline* signal_timeline,
     uint64_t signal_point, struct wlr_color_transform* color_transform, struct fx_offscreen_buffers* output_buffers,
-    enum wlr_color_transfer_function pq_sdr_transfer, bool offscreen_composition
+    enum wlr_color_transfer_function pq_sdr_transfer, bool offscreen_composition, bool prefer_blend_buffer
 ) {
   if (buffer->external_only) {
     wlr_log(WLR_ERROR, "Cannot begin render pass on external-only framebuffer");
@@ -6359,6 +6359,7 @@ struct fx_render_pass* fx_begin_buffer_pass(
 
     float inv_check[9];
     const bool direct_eligible = !offscreen_composition
+        && !prefer_blend_buffer
         && pass->output_lut == NULL
         && pass->output_icc_lut == NULL
         && (state.tf == WLR_COLOR_TRANSFER_FUNCTION_EXT_LINEAR

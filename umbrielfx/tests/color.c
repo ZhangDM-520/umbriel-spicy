@@ -2070,6 +2070,11 @@ static bool test_shared_output_buffers(struct fixture* fixture) {
   if (output_buffers != NULL) {
     ok = check(output_buffers->blend_buffer == shared_blend, "first output pass targets the shared blend buffer") && ok;
   }
+  ok = check(
+           shared_blend != NULL && shared_blend->buffer == NULL && shared_blend->owned,
+           "shared blend buffer is Vulkan-owned optimal allocation"
+       )
+      && ok;
   bool submitted = wlr_render_pass_submit(pass);
   ok = check(submitted, "submit first shared-output pass") && ok;
   if (!submitted) {
@@ -2123,6 +2128,11 @@ static bool test_shared_output_buffers(struct fixture* fixture) {
   ok = check(fx_pass->buffer != shared_blend, "generic pass does not borrow the output blend buffer") && ok;
   ok = check(
            fx_pass->output_buffer->blend_buffer == fx_pass->buffer, "generic pass keeps its blend buffer on the target"
+       )
+      && ok;
+  ok = check(
+           fx_pass->buffer != NULL && fx_pass->buffer->buffer == NULL && fx_pass->buffer->owned,
+           "generic blend buffer is Vulkan-owned optimal allocation"
        )
       && ok;
   ok = check(wlr_render_pass_submit(pass), "submit generic transformed pass") && ok;
@@ -4506,6 +4516,161 @@ static bool test_direct_output_xform(struct fixture* fixture) {
   return ok;
 }
 
+// Reproduces the seed-positive sequence: color-managed output with an
+// invalidated shared blend buffer and partial damage, drawing an opaque
+// texture followed by a translucent texture.
+static bool test_prepass_linear_blend_planning(struct fixture* fixture) {
+  const uint8_t bg_pixel[4] = {64, 128, 192, 255};
+  const uint8_t bg_expected[4] = {192, 128, 64, 255};
+  const uint8_t overlay_pixel[4] = {255, 0, 0, 255};
+  struct wlr_color_primaries srgb;
+  wlr_color_primaries_from_named(&srgb, WLR_COLOR_NAMED_PRIMARIES_SRGB);
+
+  struct wlr_color_transform* transform =
+      wlr_color_transform_init_linear_to_inverse_eotf(WLR_COLOR_TRANSFER_FUNCTION_SRGB);
+  struct wlr_texture* bg_tex = wlr_texture_from_pixels(fixture->renderer, DRM_FORMAT_XBGR8888, 4, 1, 1, bg_pixel);
+  struct wlr_texture* overlay_tex =
+      wlr_texture_from_pixels(fixture->renderer, DRM_FORMAT_ABGR8888, 4, 1, 1, overlay_pixel);
+  struct wlr_buffer* planned_buf = create_output_buffer(fixture, DRM_FORMAT_ABGR8888, TEST_WIDTH, TEST_HEIGHT);
+  struct wlr_buffer* fallback_buf = create_output_buffer(fixture, DRM_FORMAT_ABGR8888, TEST_WIDTH, TEST_HEIGHT);
+  if (!check(
+          transform != NULL && bg_tex != NULL && overlay_tex != NULL && planned_buf != NULL && fallback_buf != NULL,
+          "allocate pre-pass blend planning resources"
+      )) {
+    if (bg_tex != NULL) {
+      wlr_texture_destroy(bg_tex);
+    }
+    if (overlay_tex != NULL) {
+      wlr_texture_destroy(overlay_tex);
+    }
+    if (planned_buf != NULL) {
+      wlr_buffer_drop(planned_buf);
+    }
+    if (fallback_buf != NULL) {
+      wlr_buffer_drop(fallback_buf);
+    }
+    if (transform != NULL) {
+      wlr_color_transform_unref(transform);
+    }
+    return false;
+  }
+
+  bool ok = true;
+  const struct wlr_buffer_pass_options pass_opts = {.color_transform = transform};
+  pixman_region32_t partial_clip;
+  pixman_region32_init_rect(&partial_clip, 0, 0, TEST_WIDTH / 2, TEST_HEIGHT / 2);
+
+  // 1. Defensive fallback: without the hint, direct_output_xform starts true,
+  //    opaque draw stays direct, translucent draw promotes mid-pass with
+  //    needs_full_damage flipping late, so partial damage is rejected at submit.
+  fx_offscreen_buffers_invalidate_blend(fixture->output);
+  struct wlr_render_pass* fallback_pass =
+      fx_renderer_begin_output_buffer_pass_with_hint(fixture->output, fallback_buf, &pass_opts, false, false);
+  ok = check(fallback_pass != NULL, "begin unhinted fallback pass") && ok;
+  if (fallback_pass != NULL) {
+    struct fx_render_pass* fx_pass = fx_get_render_pass(fallback_pass);
+    ok = check(fx_pass->direct_output_xform, "unhinted pass starts on direct_output_xform") && ok;
+    ok = check(!fx_pass->needs_full_damage, "unhinted pass hides needs_full_damage before draws") && ok;
+
+    wlr_render_pass_add_texture(
+        fallback_pass,
+        &(struct wlr_render_texture_options){
+            .texture = bg_tex,
+            .dst_box = {0, 0, TEST_WIDTH, TEST_HEIGHT},
+            .clip = &partial_clip,
+            .blend_mode = WLR_RENDER_BLEND_MODE_NONE,
+            .transfer_function = WLR_COLOR_TRANSFER_FUNCTION_SRGB,
+            .primaries = &srgb,
+        }
+    );
+    ok = check(
+             fx_pass->direct_output_xform && fx_pass->direct_output_has_draws,
+             "opaque draw stays direct before translucent promotion"
+         )
+        && ok;
+
+    float alpha = 0.5f;
+    wlr_render_pass_add_texture(
+        fallback_pass,
+        &(struct wlr_render_texture_options){
+            .texture = overlay_tex,
+            .dst_box = {0, 0, TEST_WIDTH / 2, TEST_HEIGHT / 2},
+            .clip = &partial_clip,
+            .alpha = &alpha,
+            .blend_mode = WLR_RENDER_BLEND_MODE_PREMULTIPLIED,
+            .transfer_function = WLR_COLOR_TRANSFER_FUNCTION_SRGB,
+            .primaries = &srgb,
+        }
+    );
+    ok = check(
+             !fx_pass->direct_output_xform && fx_pass->needs_full_damage,
+             "mid-pass promotion flips needs_full_damage late"
+         )
+        && ok;
+    ok = check(!wlr_render_pass_submit(fallback_pass), "submit guard rejects unhinted partial-damage promotion") && ok;
+  }
+
+  // 2. Pre-pass planning: with prefer_blend_buffer=true, direct_output_xform is
+  //    skipped and needs_full_damage is reported before any draw so damage
+  //    expansion initializes the whole blend buffer and submit succeeds.
+  fx_offscreen_buffers_invalidate_blend(fixture->output);
+  struct wlr_render_pass* planned_pass =
+      fx_renderer_begin_output_buffer_pass_with_hint(fixture->output, planned_buf, &pass_opts, false, true);
+  ok = check(planned_pass != NULL, "begin hinted planned pass") && ok;
+  if (planned_pass != NULL) {
+    struct fx_render_pass* fx_pass = fx_get_render_pass(planned_pass);
+    ok = check(!fx_pass->direct_output_xform, "hinted pass skips direct_output_xform") && ok;
+    ok = check(fx_pass->needs_full_damage, "hinted pass reports needs_full_damage before draws") && ok;
+
+    // Expand to full output as scene_output_prepare_blur_damage() does.
+    wlr_render_pass_add_texture(
+        planned_pass,
+        &(struct wlr_render_texture_options){
+            .texture = bg_tex,
+            .dst_box = {0, 0, TEST_WIDTH, TEST_HEIGHT},
+            .blend_mode = WLR_RENDER_BLEND_MODE_NONE,
+            .transfer_function = WLR_COLOR_TRANSFER_FUNCTION_SRGB,
+            .primaries = &srgb,
+        }
+    );
+    float alpha = 0.5f;
+    wlr_render_pass_add_texture(
+        planned_pass,
+        &(struct wlr_render_texture_options){
+            .texture = overlay_tex,
+            .dst_box = {0, 0, TEST_WIDTH / 2, TEST_HEIGHT / 2},
+            .clip = &partial_clip,
+            .alpha = &alpha,
+            .blend_mode = WLR_RENDER_BLEND_MODE_PREMULTIPLIED,
+            .transfer_function = WLR_COLOR_TRANSFER_FUNCTION_SRGB,
+            .primaries = &srgb,
+        }
+    );
+    ok = check(wlr_render_pass_submit(planned_pass), "hinted planned pass submits cleanly") && ok;
+  }
+
+  uint8_t bg_actual[4] = {0};
+  uint8_t blended_actual[4] = {0};
+  ok = ok && fixture_read_display_pixel(fixture, planned_buf, TEST_WIDTH - 2, TEST_HEIGHT - 2, bg_actual);
+  ok = ok && fixture_read_display_pixel(fixture, planned_buf, 2, 2, blended_actual);
+  // Linear-light blend of premultiplied 0.5 * sRGB(255,0,0) over sRGB(64,128,192), in BGRA byte order.
+  const uint8_t blended_expected[4] = {140, 92, 192, 255};
+  ok = check(ok && codes_close(bg_actual, bg_expected, 2), "planned pass preserves opaque background pixels") && ok;
+  ok = check(
+           ok && codes_close(blended_actual, blended_expected, 2),
+           "planned pass blends translucent overlay in linear light"
+       )
+      && ok;
+
+  pixman_region32_fini(&partial_clip);
+  wlr_texture_destroy(bg_tex);
+  wlr_texture_destroy(overlay_tex);
+  wlr_buffer_drop(planned_buf);
+  wlr_buffer_drop(fallback_buf);
+  wlr_color_transform_unref(transform);
+  return ok;
+}
+
 int main(int argc, char* argv[]) {
   if (argc != 2) {
     fprintf(stderr, "usage: %s CASE\n", argv[0]);
@@ -4617,6 +4782,8 @@ int main(int argc, char* argv[]) {
     ok = test_sdr_composition_10bit_selection(&fixture);
   } else if (strcmp(argv[1], "direct-output-xform") == 0) {
     ok = test_direct_output_xform(&fixture);
+  } else if (strcmp(argv[1], "prepass-linear-blend-planning") == 0) {
+    ok = test_prepass_linear_blend_planning(&fixture);
   } else {
     fprintf(stderr, "unknown case: %s\n", argv[1]);
     ok = false;

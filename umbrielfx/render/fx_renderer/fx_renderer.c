@@ -439,7 +439,7 @@ static void fx_renderer_destroy(struct wlr_renderer* wlr_renderer) {
 static struct wlr_render_pass* begin_buffer_pass_with_output(
     struct wlr_renderer* wlr_renderer, struct wlr_buffer* wlr_buffer, const struct wlr_buffer_pass_options* options,
     struct fx_offscreen_buffers* output_buffers, enum wlr_color_transfer_function pq_sdr_transfer,
-    bool offscreen_composition
+    bool offscreen_composition, bool prefer_blend_buffer
 ) {
   struct fx_renderer* renderer = fx_get_renderer(wlr_renderer);
 
@@ -456,7 +456,7 @@ static struct wlr_render_pass* begin_buffer_pass_with_output(
 
   struct fx_render_pass* pass = fx_begin_buffer_pass(
       buffer, timer, options->signal_timeline, options->signal_point, options->color_transform, output_buffers,
-      pq_sdr_transfer, offscreen_composition
+      pq_sdr_transfer, offscreen_composition, prefer_blend_buffer
   );
   if (!pass) {
     return NULL;
@@ -469,7 +469,7 @@ static struct wlr_render_pass* begin_buffer_pass(
     struct wlr_renderer* wlr_renderer, struct wlr_buffer* wlr_buffer, const struct wlr_buffer_pass_options* options
 ) {
   struct wlr_render_pass* pass = begin_buffer_pass_with_output(
-      wlr_renderer, wlr_buffer, options, NULL, WLR_COLOR_TRANSFER_FUNCTION_GAMMA22, false
+      wlr_renderer, wlr_buffer, options, NULL, WLR_COLOR_TRANSFER_FUNCTION_GAMMA22, false, false
   );
   if (pass != NULL && options->signal_timeline == NULL) {
     fx_get_render_pass(pass)->implicit_sync_target = true;
@@ -477,9 +477,9 @@ static struct wlr_render_pass* begin_buffer_pass(
   return pass;
 }
 
-static struct wlr_render_pass* begin_output_buffer_pass(
+struct wlr_render_pass* fx_renderer_begin_output_buffer_pass_with_hint(
     struct wlr_output* output, struct wlr_buffer* buffer, const struct wlr_buffer_pass_options* options,
-    bool offscreen_composition
+    bool offscreen_composition, bool prefer_blend_buffer
 ) {
   if (output == NULL || buffer == NULL || output->renderer == NULL || !wlr_renderer_is_fx(output->renderer)) {
     return NULL;
@@ -510,7 +510,7 @@ static struct wlr_render_pass* begin_output_buffer_pass(
 
   struct wlr_render_pass* pass = begin_buffer_pass_with_output(
       output->renderer, buffer, options, output_buffers, fx_output_get_sdr_transfer_function(output),
-      offscreen_composition
+      offscreen_composition, prefer_blend_buffer
   );
   if (pass != NULL) {
     fx_get_render_pass(pass)->output_target = true;
@@ -521,13 +521,13 @@ static struct wlr_render_pass* begin_output_buffer_pass(
 struct wlr_render_pass* fx_renderer_begin_output_buffer_pass(
     struct wlr_output* output, struct wlr_buffer* buffer, const struct wlr_buffer_pass_options* options
 ) {
-  return begin_output_buffer_pass(output, buffer, options, false);
+  return fx_renderer_begin_output_buffer_pass_with_hint(output, buffer, options, false, false);
 }
 
 struct wlr_render_pass* fx_renderer_begin_offscreen_output_buffer_pass(
     struct wlr_output* output, struct wlr_buffer* buffer, const struct wlr_buffer_pass_options* options
 ) {
-  return begin_output_buffer_pass(output, buffer, options, true);
+  return fx_renderer_begin_output_buffer_pass_with_hint(output, buffer, options, true, false);
 }
 
 bool fx_renderer_ignores_implicit_fences(struct wlr_renderer* renderer) {

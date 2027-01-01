@@ -3491,6 +3491,79 @@ void render_background(
   );
 }
 
+static bool scene_output_needs_linear_blending(
+    const struct wlr_scene_output* scene_output, const struct wlr_scene_output_state_options* options,
+    const struct render_data* render_data, const struct scene_output_effects* output_effects, bool unfiltered_pass,
+    enum wlr_scene_debug_damage_option debug_damage
+) {
+  if (options->capture_sdr
+      || output_effects != NULL
+      || render_data->transient_effects
+      || render_data->persistent_visible
+      || unfiltered_pass
+      || options->workspace_from != NULL
+      || debug_damage == WLR_SCENE_DEBUG_DAMAGE_HIGHLIGHT
+      || scene_output->scene->highlight_transparent_region
+      || render_data->capture_exclusion
+      || floor(render_data->scale) != render_data->scale
+      || render_data->logical.width * (int)render_data->scale != render_data->trans_width
+      || render_data->logical.height * (int)render_data->scale != render_data->trans_height
+      || render_data->entry_count == 0
+      || !scene_output->scene->calculate_visibility) {
+    return true;
+  }
+
+  struct wlr_output_cursor* cursor;
+  wl_list_for_each(cursor, &scene_output->output->cursors, link) {
+    if (cursor->enabled
+        && cursor->visible
+        && cursor->texture != NULL
+        && cursor != scene_output->output->hardware_cursor) {
+      return true;
+    }
+  }
+
+  pixman_region32_t uncovered;
+  pixman_region32_init_rect(
+      &uncovered, render_data->logical.x, render_data->logical.y, render_data->logical.width,
+      render_data->logical.height
+  );
+
+  for (int i = 0; i < render_data->entry_count; i++) {
+    const struct render_list_entry* entry = &render_data->entries[i];
+    if (entry->node->type != WLR_SCENE_NODE_BUFFER) {
+      pixman_region32_fini(&uncovered);
+      return true;
+    }
+    const struct wlr_scene_buffer* scene_buffer = wlr_scene_buffer_from_node(entry->node);
+    if (scene_buffer->opacity < 1.0f
+        || !scene_buffer->buffer_is_opaque
+        || scene_buffer->is_single_pixel_buffer
+        || !fx_corner_radii_is_empty(&scene_buffer->corners)
+        || (scene_buffer->continuous_sampling && !wlr_box_empty(&scene_buffer->corner_box))
+        || scene_buffer->blur.link != NULL
+        || scene_buffer->luminance_multiplier > 1.0f
+        || scene_buffer->transfer_function == WLR_COLOR_TRANSFER_FUNCTION_EXT_LINEAR
+        || scene_buffer->transfer_function == WLR_COLOR_TRANSFER_FUNCTION_ST2084_PQ
+        || scene_buffer->luminances.reference > 0.0f
+        || scene_buffer->absolute_luminance) {
+      pixman_region32_fini(&uncovered);
+      return true;
+    }
+
+    pixman_region32_t opaque;
+    pixman_region32_init(&opaque);
+    scene_node_opaque_region(render_data->effects, entry->node, entry->x, entry->y, &opaque);
+    pixman_region32_intersect(&opaque, &opaque, &entry->node->visible);
+    pixman_region32_subtract(&uncovered, &uncovered, &opaque);
+    pixman_region32_fini(&opaque);
+  }
+
+  const bool needs_blend = pixman_region32_not_empty(&uncovered);
+  pixman_region32_fini(&uncovered);
+  return needs_blend;
+}
+
 static void rebuild_render_list(
     struct wlr_scene_node* root, struct wlr_box* walk_box, struct render_list_constructor_data* list_con,
     struct render_data* render_data
@@ -4026,8 +4099,14 @@ static bool scene_output_build_state(
 
   struct wlr_render_pass* render_pass;
   if (wlr_renderer_is_fx(output->renderer)) {
-    render_pass = blur_composition ? fx_renderer_begin_offscreen_output_buffer_pass(output, buffer, &pass_options)
-                                   : fx_renderer_begin_output_buffer_pass(output, buffer, &pass_options);
+    const bool prefer_blend_buffer = !blur_composition
+        && pass_options.color_transform != NULL
+        && scene_output_needs_linear_blending(
+            scene_output, options, &render_data, output_effects, unfiltered_pass, debug_damage
+        );
+    render_pass = fx_renderer_begin_output_buffer_pass_with_hint(
+        output, buffer, &pass_options, blur_composition, prefer_blend_buffer
+    );
   } else {
     render_pass = wlr_renderer_begin_buffer_pass(output->renderer, buffer, &pass_options);
   }
