@@ -1,7 +1,10 @@
 #include "render/fx_renderer/effect.h"
 #include "render_fixture.h"
 
+#include <sys/socket.h>
+#include <unistd.h>
 #include <wlr/interfaces/wlr_buffer.h>
+#include <wlr/types/wlr_compositor.h>
 #include <wlr/util/transform.h>
 
 static bool submit_solid_frame(struct wlr_render_pass* pass, int width, int height, float red) {
@@ -1227,6 +1230,246 @@ static bool check_box_grey(const uint8_t pixel[4], int expected, const char* nam
     }
   }
   return true;
+}
+
+static struct wlr_scene_surface_scale
+supersample_scale_provider(struct wlr_output* output, struct wlr_surface* surface, void* data) {
+  return (struct wlr_scene_surface_scale){.hint = 2.0, .supersampled = true};
+}
+
+// Verify lazy 2nd-frame promotion into the 1x downsample cache, identical
+// linear-light checker output (0, 188, 188), and immediate invalidation on
+// buffer commit.
+static bool test_box_downsample_cache(struct fixture* fixture) {
+  bool ok = true;
+  struct wlr_scene* scene = NULL;
+  struct wlr_buffer* checker_buf = NULL;
+  struct wlr_buffer* red_buf = NULL;
+
+  struct wlr_output_state enable_state;
+  wlr_output_state_init(&enable_state);
+  wlr_output_state_set_enabled(&enable_state, true);
+  wlr_output_state_set_custom_mode(&enable_state, TEST_WIDTH, TEST_HEIGHT, 0);
+  bool enabled = wlr_output_commit_state(fixture->output, &enable_state);
+  wlr_output_state_finish(&enable_state);
+  if (!check(enabled, "enable scene output for downsample cache")) {
+    return false;
+  }
+
+  const int src_w = TEST_WIDTH * 2;
+  const int src_h = TEST_HEIGHT * 2;
+  checker_buf = create_output_buffer(fixture, DRM_FORMAT_ABGR8888, src_w, src_h);
+  red_buf = create_output_buffer(fixture, DRM_FORMAT_ABGR8888, src_w, src_h);
+  if (!check(checker_buf != NULL && red_buf != NULL, "allocate 2x source buffers")) {
+    ok = false;
+    goto out;
+  }
+
+  // Upload 1px cyan/black checkerboard into checker_buf.
+  {
+    uint8_t* pixels = calloc((size_t)src_w * (size_t)src_h, 4);
+    if (!check(pixels != NULL, "allocate checker pixels")) {
+      ok = false;
+      goto out;
+    }
+    for (int y = 0; y < src_h; y++) {
+      for (int x = 0; x < src_w; x++) {
+        uint8_t* p = pixels + ((size_t)y * (size_t)src_w + (size_t)x) * 4;
+        const bool on = ((x ^ y) & 1) == 0;
+        p[0] = 0;
+        p[1] = on ? 255 : 0;
+        p[2] = on ? 255 : 0;
+        p[3] = 255;
+      }
+    }
+    struct wlr_texture* tex = wlr_texture_from_pixels(fixture->renderer, DRM_FORMAT_ABGR8888, src_w * 4, src_w, src_h, pixels);
+    free(pixels);
+    if (!check(tex != NULL, "create checker upload texture")) {
+      ok = false;
+      goto out;
+    }
+    struct wlr_render_pass* pass = wlr_renderer_begin_buffer_pass(fixture->renderer, checker_buf, NULL);
+    ok = check(pass != NULL, "begin checker upload pass");
+    if (ok) {
+      wlr_render_pass_add_texture(
+          pass,
+          &(struct wlr_render_texture_options){
+              .texture = tex,
+              .dst_box = {.width = src_w, .height = src_h},
+              .blend_mode = WLR_RENDER_BLEND_MODE_NONE,
+          }
+      );
+      ok = check(wlr_render_pass_submit(pass), "submit checker upload pass");
+    }
+    wlr_texture_destroy(tex);
+    if (!ok) {
+      goto out;
+    }
+  }
+
+  // Fill red_buf with solid red (255, 0, 0, 255).
+  {
+    struct wlr_render_pass* pass = wlr_renderer_begin_buffer_pass(fixture->renderer, red_buf, NULL);
+    ok = check(pass != NULL, "begin red upload pass");
+    if (ok) {
+      wlr_render_pass_add_rect(
+          pass,
+          &(struct wlr_render_rect_options){
+              .box = {.width = src_w, .height = src_h},
+              .color = {.r = 1.0f, .g = 0.0f, .b = 0.0f, .a = 1.0f},
+              .blend_mode = WLR_RENDER_BLEND_MODE_NONE,
+          }
+      );
+      ok = check(wlr_render_pass_submit(pass), "submit red upload pass");
+    }
+    if (!ok) {
+      goto out;
+    }
+  }
+
+  scene = wlr_scene_create();
+  if (!check(scene != NULL, "create scene for downsample cache")) {
+    ok = false;
+    goto out;
+  }
+  wlr_scene_set_preferred_scale_provider(scene, supersample_scale_provider, NULL);
+  struct wlr_scene_output* scene_output = wlr_scene_output_create(scene, fixture->output);
+  if (!check(scene_output != NULL, "create scene output for downsample cache")) {
+    ok = false;
+    goto out;
+  }
+  wlr_scene_output_set_direct_scanout_enabled(scene_output, false);
+
+  int sockets[2] = {-1, -1};
+  if (!check(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sockets) == 0, "create test client socketpair")) {
+    ok = false;
+    goto out;
+  }
+  struct wl_client* client = wl_client_create(fixture->display, sockets[0]);
+  if (!check(client != NULL, "create test wl_client")) {
+    close(sockets[0]);
+    close(sockets[1]);
+    ok = false;
+    goto out;
+  }
+
+  struct wlr_surface surface = {0};
+  surface.resource = wl_resource_create(client, &wl_surface_interface, wl_surface_interface.version, 0);
+  if (!check(surface.resource != NULL, "create test wl_surface resource")) {
+    wl_client_destroy(client);
+    close(sockets[1]);
+    ok = false;
+    goto out;
+  }
+  wl_list_init(&surface.current_outputs);
+  wl_list_init(&surface.current.frame_callback_list);
+  wl_signal_init(&surface.events.destroy);
+  wl_signal_init(&surface.events.commit);
+  wlr_addon_set_init(&surface.addons);
+  pixman_region32_init(&surface.opaque_region);
+
+  struct wlr_scene_surface* scene_surface = wlr_scene_surface_create(&scene->tree, &surface);
+  if (!check(scene_surface != NULL, "create scene surface for downsample cache")) {
+    ok = false;
+    goto out_surface;
+  }
+  struct wlr_scene_buffer* scene_buffer = scene_surface->buffer;
+  wlr_scene_buffer_set_buffer(scene_buffer, checker_buf);
+  wlr_scene_buffer_set_dest_size(scene_buffer, TEST_WIDTH, TEST_HEIGHT);
+  wlr_scene_buffer_set_filter_mode(scene_buffer, WLR_SCALE_FILTER_BILINEAR);
+
+  const uint8_t expected_cyan[4] = {0, 188, 188, 255};
+  const uint8_t expected_red[4] = {255, 0, 0, 255};
+  uint8_t out_pixels[TEST_WIDTH * TEST_HEIGHT][4] = {{0}};
+
+  // Frame 1: direct downsample_box, not yet promoted into cache.
+  {
+    struct wlr_output_state state;
+    wlr_output_state_init(&state);
+    bool built = wlr_scene_output_build_state(scene_output, &state, NULL);
+    ok = check(built && state.buffer != NULL, "frame 1 build state") && ok;
+    if (built && state.buffer != NULL) {
+      ok = check(read_buffer(fixture, state.buffer, DRM_FORMAT_ABGR8888, TEST_WIDTH * 4, out_pixels), "frame 1 read")
+          && ok;
+      ok = check(codes_close(out_pixels[0], expected_cyan, 1), "frame 1 checker averages to (0,188,188)") && ok;
+    }
+    wlr_output_state_finish(&state);
+    ok = check(scene_buffer->downsample_cache.texture == NULL, "frame 1 does not populate cache") && ok;
+    ok = check(scene_buffer->downsample_cache.static_hits == 1, "frame 1 records static_hits == 1") && ok;
+  }
+
+  // Frame 2: unchanged buffer promotes into 1x downsample cache.
+  {
+    wlr_damage_ring_add_whole(&scene_output->damage_ring);
+    struct wlr_output_state state;
+    wlr_output_state_init(&state);
+    bool built = wlr_scene_output_build_state(scene_output, &state, NULL);
+    ok = check(built && state.buffer != NULL, "frame 2 build state") && ok;
+    if (built && state.buffer != NULL) {
+      ok = check(read_buffer(fixture, state.buffer, DRM_FORMAT_ABGR8888, TEST_WIDTH * 4, out_pixels), "frame 2 read")
+          && ok;
+      ok = check(codes_close(out_pixels[0], expected_cyan, 1), "frame 2 cached checker averages to (0,188,188)") && ok;
+    }
+    wlr_output_state_finish(&state);
+    ok = check(scene_buffer->downsample_cache.texture != NULL, "frame 2 populates downsample cache") && ok;
+    ok = check(scene->downsample_cache_bytes > 0, "frame 2 accounts downsample cache bytes") && ok;
+  }
+
+  // Frame 3: cache hit fast path produces identical pixels.
+  {
+    wlr_damage_ring_add_whole(&scene_output->damage_ring);
+    struct wlr_output_state state;
+    wlr_output_state_init(&state);
+    bool built = wlr_scene_output_build_state(scene_output, &state, NULL);
+    ok = check(built && state.buffer != NULL, "frame 3 build state") && ok;
+    if (built && state.buffer != NULL) {
+      ok = check(read_buffer(fixture, state.buffer, DRM_FORMAT_ABGR8888, TEST_WIDTH * 4, out_pixels), "frame 3 read")
+          && ok;
+      ok = check(codes_close(out_pixels[0], expected_cyan, 1), "frame 3 cache hit matches (0,188,188)") && ok;
+    }
+    wlr_output_state_finish(&state);
+  }
+
+  // Commit new buffer: cache must invalidate immediately and next frame must show red.
+  wlr_scene_buffer_set_buffer(scene_buffer, red_buf);
+  ok = check(scene_buffer->downsample_cache.texture == NULL, "new buffer immediately drops cache texture") && ok;
+  ok = check(scene_buffer->downsample_cache.fb == NULL, "new buffer immediately drops cache fb") && ok;
+  ok = check(scene->downsample_cache_bytes == 0, "new buffer clears scene downsample cache bytes") && ok;
+
+  {
+    wlr_damage_ring_add_whole(&scene_output->damage_ring);
+    struct wlr_output_state state;
+    wlr_output_state_init(&state);
+    bool built = wlr_scene_output_build_state(scene_output, &state, NULL);
+    ok = check(built && state.buffer != NULL, "frame 4 build state") && ok;
+    if (built && state.buffer != NULL) {
+      ok = check(read_buffer(fixture, state.buffer, DRM_FORMAT_ABGR8888, TEST_WIDTH * 4, out_pixels), "frame 4 read")
+          && ok;
+      ok = check(codes_close(out_pixels[0], expected_red, 1), "frame 4 shows new red buffer immediately") && ok;
+    }
+    wlr_output_state_finish(&state);
+  }
+
+  wlr_scene_node_destroy(&scene->tree.node);
+  scene = NULL;
+
+out_surface:
+  wl_signal_emit_mutable(&surface.events.destroy, NULL);
+  wlr_addon_set_finish(&surface.addons);
+  pixman_region32_fini(&surface.opaque_region);
+  wl_client_destroy(client);
+  close(sockets[1]);
+out:
+  if (scene != NULL) {
+    wlr_scene_node_destroy(&scene->tree.node);
+  }
+  if (red_buf != NULL) {
+    wlr_buffer_drop(red_buf);
+  }
+  if (checker_buf != NULL) {
+    wlr_buffer_drop(checker_buf);
+  }
+  return ok;
 }
 
 // The box downsample averages in linear light, so a passthrough draw must decode
@@ -4912,6 +5155,8 @@ int main(int argc, char* argv[]) {
     ok = test_box_downsample_curves(&fixture);
   } else if (strcmp(argv[1], "box-downsample-area") == 0) {
     ok = test_box_downsample_area(&fixture);
+  } else if (strcmp(argv[1], "box-downsample-cache") == 0) {
+    ok = test_box_downsample_cache(&fixture);
   } else if (strcmp(argv[1], "gamma22-to-srgb") == 0) {
     ok = test_gamma22_to_srgb(&fixture);
   } else if (strcmp(argv[1], "pq-roundtrip") == 0) {

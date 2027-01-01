@@ -6297,6 +6297,66 @@ void fx_render_pass_release_shadow_caster(struct fx_render_pass* pass, struct wl
   }
 }
 
+bool fx_render_pass_downsample_to_framebuffer(
+    struct fx_render_pass* pass, struct fx_framebuffer** fb, struct wlr_texture** out_texture, int width, int height,
+    uint32_t drm_format, const struct fx_render_texture_options* src_options
+) {
+  if (pass == NULL || pass->vk_state == NULL || pass->vk_state->failed || width <= 0 || height <= 0) {
+    return false;
+  }
+  struct fx_renderer* renderer = pass->buffer->renderer;
+  bool failed = false;
+  fx_framebuffer_get_or_create_custom(renderer, NULL, width, height, drm_format, fb, &failed);
+  if (failed || *fb == NULL) {
+    return false;
+  }
+  if (*out_texture != NULL) {
+    wlr_texture_destroy(*out_texture);
+    *out_texture = NULL;
+  }
+  *out_texture = fx_texture_from_framebuffer(renderer, *fb, (*fb)->buffer);
+  if (*out_texture == NULL) {
+    return false;
+  }
+
+  struct fx_framebuffer* saved_buffer = pass->buffer;
+  const bool saved_suppress_updated = pass->suppress_updated;
+  const bool saved_suppress_capture = pass->suppress_capture_draws;
+  const bool saved_direct_output_xform = pass->direct_output_xform;
+  const struct temp_viewport vp = temp_viewport_begin(pass, width, height);
+
+  pass->buffer = *fb;
+  pass->suppress_updated = true;
+  pass->suppress_capture_draws = true;
+  pass->direct_output_xform = false;
+
+  struct fx_render_texture_options pop_opts = *src_options;
+  pop_opts.base.dst_box = (struct wlr_box){.x = 0, .y = 0, .width = width, .height = height};
+  pop_opts.base.transform = WL_OUTPUT_TRANSFORM_NORMAL;
+  pop_opts.base.clip = NULL;
+  pop_opts.base.alpha = NULL;
+  pop_opts.base.filter_mode = WLR_SCALE_FILTER_BILINEAR;
+  pop_opts.base.blend_mode = WLR_RENDER_BLEND_MODE_NONE;
+  pop_opts.clip_box = NULL;
+  pop_opts.corners = (struct fx_corner_fradii){0};
+  pop_opts.clipped_region = (struct clipped_fregion){0};
+  pop_opts.sampling_box = (struct wlr_fbox){0};
+  pop_opts.sampling_clip_box = (struct wlr_fbox){0};
+  pop_opts.downsample_box = true;
+  pop_opts.region_mask = NULL;
+  pop_opts.discard_transparent = 0.0f;
+
+  fx_render_pass_add_texture(pass, &pop_opts);
+
+  pass->buffer = saved_buffer;
+  pass->suppress_updated = saved_suppress_updated;
+  pass->suppress_capture_draws = saved_suppress_capture;
+  pass->direct_output_xform = saved_direct_output_xform;
+  temp_viewport_end(pass, &vp);
+
+  return !pass->vk_state->failed;
+}
+
 void fx_renderer_fail_effect_capture_for_test(struct wlr_renderer* renderer, bool fail) {
   fx_get_renderer(renderer)->fail_effect_capture_for_test = fail;
 }

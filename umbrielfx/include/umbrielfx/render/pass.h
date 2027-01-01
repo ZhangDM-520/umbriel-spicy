@@ -15,6 +15,7 @@
 
 struct fx_vk_image;
 struct fx_vk_pass_state;
+struct fx_render_texture_options;
 
 struct fx_render_pass {
   struct wlr_render_pass base;
@@ -111,6 +112,12 @@ void fx_render_pass_end_capture(
 );
 // Releases a reusable shadow caster texture and returns its scratch buffer to the pool.
 void fx_render_pass_release_shadow_caster(struct fx_render_pass* pass, struct wlr_texture* caster);
+// Populate a cached 1x prefiltered framebuffer from a supersampled source texture
+// using the pass's box-filter shader without disturbing the active render target.
+bool fx_render_pass_downsample_to_framebuffer(
+    struct fx_render_pass* pass, struct fx_framebuffer** fb, struct wlr_texture** out_texture, int width, int height,
+    uint32_t drm_format, const struct fx_render_texture_options* src_options
+);
 // `box` and `logical_box` are the node's boxes; `expand` (logical px) grows the
 // drawn rectangle on every side. `uv` in the program spans the drawn rectangle.
 void fx_render_pass_end_animation(
