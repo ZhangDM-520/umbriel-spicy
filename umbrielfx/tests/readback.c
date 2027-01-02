@@ -4,6 +4,7 @@
 #include <linux/dma-buf.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <wlr/interfaces/wlr_buffer.h>
 #include <wlr/interfaces/wlr_ext_image_capture_source_v1.h>
 #include <wlr/render/drm_format_set.h>
 #include <wlr/types/wlr_ext_image_capture_source_v1.h>
@@ -504,6 +505,163 @@ static bool test_modifier_foreign_release(struct fixture* fixture) {
   return ok;
 }
 
+struct shm_test_buffer {
+  struct wlr_buffer base;
+  void* data;
+  uint32_t format;
+  size_t stride;
+};
+
+static bool
+shm_test_buffer_begin_access(struct wlr_buffer* buffer, uint32_t flags, void** data, uint32_t* format, size_t* stride) {
+  struct shm_test_buffer* buf = wl_container_of(buffer, buf, base);
+  *data = buf->data;
+  *format = buf->format;
+  *stride = buf->stride;
+  return true;
+}
+
+static void shm_test_buffer_end_access(struct wlr_buffer* buffer) {}
+
+static const struct wlr_buffer_impl shm_test_buffer_impl = {
+    .destroy = wlr_buffer_finish,
+    .begin_data_ptr_access = shm_test_buffer_begin_access,
+    .end_data_ptr_access = shm_test_buffer_end_access,
+};
+
+static bool verify_shm_pixels(struct wlr_texture* tex, const uint32_t* expected, int w, int h, uint32_t* readback) {
+  const uint32_t stride = (uint32_t)w * 4U;
+  memset(readback, 0, (size_t)stride * (size_t)h);
+  if (!check(
+          wlr_texture_read_pixels(
+              tex,
+              &(struct wlr_texture_read_pixels_options){
+                  .data = readback,
+                  .format = DRM_FORMAT_ABGR8888,
+                  .stride = stride,
+                  .src_box = {.width = w, .height = h},
+              }
+          ),
+          "wlr_texture_read_pixels succeeds"
+      )) {
+    return false;
+  }
+  if (memcmp(readback, expected, (size_t)stride * (size_t)h) != 0) {
+    size_t n = (size_t)w * (size_t)h;
+    size_t mismatch = 0;
+    for (size_t i = 0; i < n; i++) {
+      if (readback[i] != expected[i]) {
+        mismatch = i;
+        break;
+      }
+    }
+    fprintf(
+        stderr, "FAIL: SHM pixel mismatch at (%zu, %zu) (got 0x%08X, expected 0x%08X)\n", mismatch % (size_t)w,
+        mismatch / (size_t)w, readback[mismatch], expected[mismatch]
+    );
+    return false;
+  }
+  return true;
+}
+
+static bool test_shm_hybrid_dcc_demotion(struct fixture* fixture) {
+  const int w = 512;
+  const int h = 512;
+  const uint32_t stride = (uint32_t)w * 4U;
+  const size_t n_pixels = (size_t)w * (size_t)h;
+  uint32_t* pixels = malloc(n_pixels * sizeof(uint32_t));
+  uint32_t* readback = malloc(n_pixels * sizeof(uint32_t));
+  if (!check(pixels != NULL && readback != NULL, "allocate 512x512 SHM test buffers")) {
+    free(pixels);
+    free(readback);
+    return false;
+  }
+
+  for (size_t i = 0; i < n_pixels; i++) {
+    pixels[i] = 0xFF102030U;
+  }
+
+  struct wlr_texture* wlr_tex = wlr_texture_from_pixels(fixture->renderer, DRM_FORMAT_ABGR8888, stride, w, h, pixels);
+  if (!check(wlr_tex != NULL, "create 512x512 SHM texture")) {
+    free(pixels);
+    free(readback);
+    return false;
+  }
+
+  struct fx_texture* fx_tex = fx_get_texture(wlr_tex);
+  struct fx_renderer* fx_r = fx_tex->fx_renderer;
+  bool ok = check(fx_tex->owns_image, "SHM texture owns its Vulkan image")
+      && check(!fx_tex->image.has_host_transfer,
+               "initial 512x512 SHM texture uses DCC path (has_host_transfer == false)")
+      && verify_shm_pixels(wlr_tex, pixels, w, h, readback);
+
+  struct shm_test_buffer buf = {.data = pixels, .format = DRM_FORMAT_ABGR8888, .stride = stride};
+  wlr_buffer_init(&buf.base, &shm_test_buffer_impl, w, h);
+
+  // 3 small partial updates (< 50% area) must NOT demote.
+  for (int iter = 0; ok && iter < 3; iter++) {
+    uint32_t color = 0xFF405000U + (uint32_t)iter;
+    int px = iter * 64;
+    for (int y = 0; y < 64; y++) {
+      for (int x = 0; x < 64; x++) {
+        pixels[(size_t)y * (size_t)w + (size_t)(px + x)] = color;
+      }
+    }
+    pixman_region32_t damage;
+    pixman_region32_init_rect(&damage, px, 0, 64, 64);
+    ok = check(wlr_texture_update_from_buffer(wlr_tex, &buf.base, &damage), "partial SHM update succeeds")
+        && check(!fx_tex->image.has_host_transfer, "partial SHM update does not demote")
+        && verify_shm_pixels(wlr_tex, pixels, w, h, readback);
+    pixman_region32_fini(&damage);
+  }
+
+  // 2 full-frame updates demote when vk->has_host_image_copy is true, else stay false.
+  for (int iter = 0; ok && iter < 2; iter++) {
+    uint32_t color = iter == 0 ? 0xFF708090U : 0xFFA0B0C0U;
+    for (size_t i = 0; i < n_pixels; i++) {
+      pixels[i] = color;
+    }
+    pixman_region32_t damage;
+    pixman_region32_init_rect(&damage, 0, 0, w, h);
+    ok = check(wlr_texture_update_from_buffer(wlr_tex, &buf.base, &damage), "full-frame SHM update succeeds");
+    pixman_region32_fini(&damage);
+    if (ok && iter == 0) {
+      ok = check(!fx_tex->image.has_host_transfer, "first full-frame update does not yet demote");
+    }
+    if (ok && iter == 1) {
+      ok = check(
+          fx_tex->image.has_host_transfer == fx_r->vk->has_host_image_copy,
+          "second full-frame update demotes iff vk->has_host_image_copy"
+      );
+    }
+    if (ok) {
+      ok = verify_shm_pixels(wlr_tex, pixels, w, h, readback);
+    }
+  }
+
+  // 3rd full-frame update on the demoted (or non-demoted 1.3) image.
+  if (ok) {
+    for (size_t i = 0; i < n_pixels; i++) {
+      pixels[i] = 0xFFD0E0F0U;
+    }
+    pixman_region32_t damage;
+    pixman_region32_init_rect(&damage, 0, 0, w, h);
+    ok = check(wlr_texture_update_from_buffer(wlr_tex, &buf.base, &damage), "third full-frame SHM update succeeds")
+        && check(
+             fx_tex->image.has_host_transfer == fx_r->vk->has_host_image_copy,
+             "third full-frame update preserves has_host_transfer state"
+        )
+        && verify_shm_pixels(wlr_tex, pixels, w, h, readback);
+    pixman_region32_fini(&damage);
+  }
+
+  wlr_buffer_drop(&buf.base);
+  wlr_texture_destroy(wlr_tex);
+  free(pixels);
+  free(readback);
+  return ok;
+}
+
 int main(int argc, char* argv[]) {
   if (argc != 2) {
     fprintf(stderr, "usage: %s CASE\n", argv[0]);
@@ -528,6 +686,8 @@ int main(int argc, char* argv[]) {
     ok = test_full_format_avoids_readback(&fixture);
   } else if (strcmp(argv[1], "modifier-foreign-release") == 0) {
     ok = test_modifier_foreign_release(&fixture);
+  } else if (strcmp(argv[1], "shm-hybrid-dcc-demotion") == 0) {
+    ok = test_shm_hybrid_dcc_demotion(&fixture);
   } else {
     fprintf(stderr, "unknown case: %s\n", argv[1]);
     ok = false;

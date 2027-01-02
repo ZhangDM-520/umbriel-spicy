@@ -117,6 +117,7 @@ struct fx_texture {
   struct fx_vk_image image;
   bool owns_image;
   bool has_alpha;
+  uint8_t full_shm_updates;
 
   uint32_t drm_format;
   struct fx_framebuffer* buffer;

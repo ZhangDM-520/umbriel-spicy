@@ -24,6 +24,27 @@ struct fx_texture* fx_get_texture(struct wlr_texture* wlr_texture) {
   return texture;
 }
 
+static bool shm_format_supports_host_transfer(struct fx_vk_device* vk, VkFormat vk_format) {
+#ifdef VK_VERSION_1_4
+  if (!vk->has_host_image_copy) {
+    return false;
+  }
+  VkFormatProperties3 fmt_props3 = {
+      .sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3,
+  };
+  VkFormatProperties2 fmt_props2 = {
+      .sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2,
+      .pNext = &fmt_props3,
+  };
+  vkGetPhysicalDeviceFormatProperties2(vk->phdev, vk_format, &fmt_props2);
+  return (fmt_props3.optimalTilingFeatures & VK_FORMAT_FEATURE_2_HOST_IMAGE_TRANSFER_BIT) != 0;
+#else
+  (void)vk;
+  (void)vk_format;
+  return false;
+#endif
+}
+
 static bool fx_texture_update_from_buffer(
     struct wlr_texture* wlr_texture, struct wlr_buffer* buffer, const pixman_region32_t* damage
 ) {
@@ -56,6 +77,48 @@ static bool fx_texture_update_from_buffer(
   if (rects_len <= 0) {
     wlr_buffer_end_data_ptr_access(buffer);
     return true;
+  }
+
+  if (!texture->image.has_host_transfer
+      && shm_format_supports_host_transfer(texture->fx_renderer->vk, fmt->vk_format)) {
+    const int32_t w = (int32_t)texture->wlr_texture.width;
+    const int32_t h = (int32_t)texture->wlr_texture.height;
+    const uint64_t tex_area = (uint64_t)w * (uint64_t)h;
+    if (tex_area >= 512ULL * 512ULL) {
+      uint64_t damage_area = 0;
+      for (int i = 0; i < rects_len; i++) {
+        int32_t x1 = rects[i].x1 < 0 ? 0 : (rects[i].x1 > w ? w : rects[i].x1);
+        int32_t y1 = rects[i].y1 < 0 ? 0 : (rects[i].y1 > h ? h : rects[i].y1);
+        int32_t x2 = rects[i].x2 < 0 ? 0 : (rects[i].x2 > w ? w : rects[i].x2);
+        int32_t y2 = rects[i].y2 < 0 ? 0 : (rects[i].y2 > h ? h : rects[i].y2);
+        if (x2 > x1 && y2 > y1) {
+          damage_area += (uint64_t)(x2 - x1) * (uint64_t)(y2 - y1);
+          if (damage_area >= tex_area) {
+            damage_area = tex_area;
+            break;
+          }
+        }
+      }
+      if (damage_area * 2 >= tex_area) {
+        if (texture->full_shm_updates < UINT8_MAX) {
+          texture->full_shm_updates++;
+        }
+        if (texture->full_shm_updates >= 2) {
+          const VkImageUsageFlags usage =
+              VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+          struct fx_vk_image new_image = {0};
+          if (fx_vk_image_create_2d(texture->fx_renderer->vk, w, h, texture->drm_format, usage, &new_image)) {
+            if (new_image.has_host_transfer && fx_vk_image_upload_shm(&new_image, data, (uint32_t)stride, 0, 0, w, h)) {
+              fx_renderer_retire_image(texture->fx_renderer, NULL, &texture->image);
+              texture->image = new_image;
+              wlr_buffer_end_data_ptr_access(buffer);
+              return true;
+            }
+            fx_vk_image_destroy(&new_image);
+          }
+        }
+      }
+    }
   }
 
   uint64_t wait_val = texture->image.last_read_timeline > texture->image.last_write_timeline
@@ -360,8 +423,13 @@ static struct wlr_texture* fx_texture_from_pixels(
     return NULL;
   }
 
-  const VkImageUsageFlags usage =
+  VkFormatProperties fmt_props;
+  vkGetPhysicalDeviceFormatProperties(renderer->vk->phdev, fmt->vk_format, &fmt_props);
+  VkImageUsageFlags usage =
       VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+  if ((fmt_props.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) != 0) {
+    usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+  }
   if (!fx_vk_image_create_2d(renderer->vk, (int)width, (int)height, drm_format, usage, &texture->image)) {
     wl_list_remove(&texture->link);
     free(texture);
